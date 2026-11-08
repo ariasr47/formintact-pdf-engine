@@ -98,7 +98,7 @@ def health() -> HealthResponse:
 def probe(req: ProbeRequest) -> ProbeResponse:
     original = _input(_job_dir(req.job_id) / naming.ORIGINAL)
     try:
-        layers = pdfops.probe(original, req.max_pages)
+        kinds = pdfops.probe_pages(original, req.max_pages)
     except pdfops.PdfValidationError as exc:
         return ProbeResponse(
             outcome="rejected",
@@ -108,7 +108,11 @@ def probe(req: ProbeRequest) -> ProbeResponse:
     return ProbeResponse(
         outcome="accepted",
         rejection=None,
-        pages=[ProbePage(number=i + 1, has_text_layer=t) for i, t in enumerate(layers)],
+        pages=[
+            ProbePage(number=i + 1, has_text_layer=kind.has_text, scanned=kind.scanned,
+                      photo_words=kind.photo_words)
+            for i, kind in enumerate(kinds)
+        ],
     )
 
 

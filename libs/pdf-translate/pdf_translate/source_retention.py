@@ -7,11 +7,13 @@ elsewhere on a page do not change a translated occurrence's rendering path.
 """
 from __future__ import annotations
 
+import contextvars
+import functools
 import hashlib
 import io
 import math
 import unicodedata
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 
 import pikepdf
@@ -434,13 +436,208 @@ def _positioned_shows(group, source_page=None, page_transform=None):
     return tuple(parts)
 
 
+# A run observes the same text group again and again: every placement pass reads
+# the same source, and a pass that redraws one run leaves the rest as they were.
+# Each observation builds a one-page file, saves it, reopens it and reads its
+# glyphs (7 ms), so a run remembers what it has seen. An observation is a pure
+# function of the probe file, which is the page without /Contents and /Annots
+# plus the payload, so that is the key. The memory belongs to one run:
+# `observation_scope()` opens it and closing it frees it; nothing is kept for
+# another document, and a content key could not hand back a wrong answer if one
+# scope ever met a second document.
+_OBSERVATIONS: contextvars.ContextVar[_Observations | None] = contextvars.ContextVar(
+    'source_retention_observations', default=None)
+_PAGE_KEYS: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    'source_retention_page_keys', default=None)
+# Characters a run may hold in its memory. A dense court form holds 196,000 and
+# grows the process by 91 MB (about 0.5 KB a character), so this is about 300 MB.
+# Past it observations are computed, not kept: a very large document costs time,
+# never memory.
+_OBSERVATION_CHARS = 600000
+# What a page key may walk: a form's resources are a few thousand objects.
+_PAGE_KEY_NODES = 200000
+_PAGE_KEY_DEPTH = 100
+# The probe replaces /Contents, drops /Annots and keeps nothing above the page;
+# /B (article beads) links to other pages.
+_PAGE_KEY_SKIPPED = frozenset({'/Contents', '/Annots', '/Parent', '/B'})
+_PAGE_KEY_INHERITED = ('/Resources', '/MediaBox', '/CropBox', '/Rotate')
+
+
+class _Observations:
+    """Observations already made in one run: plain data, never a native object."""
+    __slots__ = ('entries', 'hits', 'misses', 'unkeyed', 'chars')
+
+    def __init__(self):
+        self.entries, self.hits, self.misses, self.unkeyed, self.chars = {}, 0, 0, 0, 0
+
+    def get(self, key):
+        found = self.entries.get(key)
+        if found is not None:
+            self.hits += 1
+        return found
+
+    def put(self, key, value):
+        self.misses += 1
+        spans, traces = value
+        weight = 1 + sum(len(item['chars']) for item in spans) + sum(len(item['chars']) for item in traces)
+        if self.chars + weight <= _OBSERVATION_CHARS:
+            self.entries[key] = value
+            self.chars += weight
+
+    def close(self):
+        self.entries.clear()
+        self.chars = 0
+
+
+@contextmanager
+def observation_scope():
+    """Remember `_observe_group` results until the run that opened this ends.
+
+    Open it once around every pass over one source document. A scope opened
+    inside another joins it, so `prepare` and `verify_final` open their own and
+    share a caller's. The values are shared, not copied: nothing reads them
+    without leaving them as they were. Yields the counters (hits, misses).
+    """
+    outer = _OBSERVATIONS.get()
+    if outer is not None:
+        yield outer
+        return
+    scope = _Observations()
+    token = _OBSERVATIONS.set(scope)
+    try:
+        yield scope
+    finally:
+        _OBSERVATIONS.reset(token)
+        scope.close()
+
+
+def _per_call(function):
+    """Run ``function`` in an observation scope that also keys its pages.
+
+    The page keys hold native page objects, so they live no longer than the call
+    that made them, on the thread that made them.
+    """
+    @functools.wraps(function)
+    def call(*args, **kwargs):
+        with observation_scope():
+            keys = {}
+            token = _PAGE_KEYS.set(keys)
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _PAGE_KEYS.reset(token)
+                keys.clear()
+    return call
+
+
+class _Unkeyable(Exception):
+    """The page holds more than a key can honestly stand for."""
+
+
+def _page_key(page):
+    """Digest of everything an observation reads from ``page`` except the payload.
+
+    That is the page dictionary and all it reaches (resources, fonts and their
+    programs, images), with the inherited resources and boxes, hashed by content.
+    Object numbers never enter it, so equal content gives an equal key in
+    another file. None when the page cannot be keyed; it is then observed
+    without the memory.
+    """
+    digest = hashlib.sha256()
+    numbered = {}
+    budget = [_PAGE_KEY_NODES]
+
+    def feed(value, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > _PAGE_KEY_DEPTH:
+            raise _Unkeyable
+        if isinstance(value, (pikepdf.Dictionary, pikepdf.Array, pikepdf.Stream)):
+            if value.is_indirect:
+                number = numbered.get(value.objgen)
+                if number is not None:
+                    digest.update(b'R%d;' % number)
+                    return
+                numbered[value.objgen] = number = len(numbered)
+                digest.update(b'O%d;' % number)
+            if isinstance(value, pikepdf.Array):
+                digest.update(b'[%d;' % len(value))
+                for item in value:
+                    feed(item, depth+1)
+                return
+            items = sorted(((str(name), item) for name, item in value.items()), key=lambda row: row[0])
+            digest.update(b'<%d;' % len(items))
+            for name, item in items:
+                digest.update(b'%d:%s' % (len(name.encode()), name.encode()))
+                feed(item, depth+1)
+            if isinstance(value, pikepdf.Stream):
+                raw = value.read_raw_bytes()
+                digest.update(b'S%d;' % len(raw))
+                digest.update(raw)
+        elif isinstance(value, pikepdf.String):
+            raw = bytes(value)
+            digest.update(b'(%d;' % len(raw))
+            digest.update(raw)
+        elif isinstance(value, pikepdf.Name):
+            digest.update(b'/%s;' % str(value).encode())
+        elif isinstance(value, bool) or value is None:
+            digest.update(b'b%d;' % (-1 if value is None else value))
+        elif isinstance(value, (int, float, Decimal)):
+            digest.update(b'n%s;' % str(value).encode())
+        else:
+            raise _Unkeyable
+
+    try:
+        root = page.obj
+        for name in sorted(str(name) for name in root.keys()):
+            if name not in _PAGE_KEY_SKIPPED:
+                digest.update(b'k%s;' % name.encode())
+                feed(root[name], 1)
+        for name in _PAGE_KEY_INHERITED:
+            node, hops = root, 0
+            while name not in node and hops < 64 and node.get('/Parent') is not None:
+                node, hops = node['/Parent'], hops + 1
+            if node is not root and name in node:
+                digest.update(b'i%s;' % name.encode())
+                feed(node[name], 1)
+        return digest.digest()
+    except Exception:  # noqa: BLE001 - a key is an optimization; any doubt means observe without it
+        return None
+
+
+def _observation_key(source_page, payload):
+    """Key of one observation, or None when it must not be remembered."""
+    keys = _PAGE_KEYS.get()
+    if keys is None:
+        return None
+    # The entry keeps the page alive, so its id() names it for the whole call.
+    held = keys.get(id(source_page))
+    if held is None:
+        held = keys[id(source_page)] = (source_page, _page_key(source_page))
+    return None if held[1] is None else (held[1], payload)
+
+
 def _observe_group(source_page, group):
+    payload = _payload(group)
+    scope = _OBSERVATIONS.get()
+    key = None if scope is None else _observation_key(source_page, payload)
+    if key is None:
+        if scope is not None:
+            scope.unkeyed += 1
+        return _observe_payload(source_page, payload)
+    found = scope.get(key)
+    if found is None:
+        found = _observe_payload(source_page, payload)
+        scope.put(key, found)
+    return found
+
+
+def _observe_payload(source_page, payload):
     with pikepdf.new() as probe:
         probe.pages.append(source_page)
         page = probe.pages[0]
         if '/Annots' in page:
             del page['/Annots']
-        page.Contents = probe.make_stream(_payload(group))
+        page.Contents = probe.make_stream(payload)
         data = io.BytesIO()
         probe.save(data)
     with pymupdf.open(stream=data.getvalue(), filetype='pdf') as observed:
@@ -690,7 +887,8 @@ class _ResolvedGlyphProgram:
     A missing embedded program does not justify selecting a font by name.
     Keep the exact resolved font before releasing its PDF descriptor. The
     owning font/path wrappers release their references; the document remains
-    open throughout prepare(). No cross-document cache is retained.
+    open throughout prepare(). No cross-document cache is retained; the
+    observation memory (`observation_scope`) lives only inside one run.
     """
     def __init__(self, document, xref):
         native = pymupdf.mupdf
@@ -914,6 +1112,7 @@ def retainable_segments(segments, translations, legacy_conf=None):
     return result
 
 
+@_per_call
 def prepare(source_path, destination, segments, translations, *, cancel=None, legacy_conf=None,
             ink_segments=(), ink_envelopes=None, unretained=None, exclude_ids=frozenset()):
     """Vouch every retainable identity occurrence; return the retained blocks.
@@ -1573,6 +1772,7 @@ def replay_unmapped(source, target, page_number, segments):
     return kept, refused
 
 
+@_per_call
 def verify_final(path, retained, *, cancel=None):
     """Observe the actual post-canonicalization file before publishing it."""
     with pymupdf.open(path) as delivered, pikepdf.open(path) as parsed, ExitStack() as stack:

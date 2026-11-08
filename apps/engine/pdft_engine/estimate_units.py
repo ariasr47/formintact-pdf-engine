@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pdft_engine_contract.billing import BillableUnits
 
+from pdft_engine import pdfops
 from pdft_engine.preflight import letter_counts
 
 __all__ = ["BillableUnits", "count_billable_units", "count_pages"]
@@ -14,7 +15,12 @@ def _page_stats(pdf_path: Path, page_number: int) -> tuple[int, int, int, int]:
     import pymupdf
 
     with pymupdf.open(pdf_path) as document:
-        blocks = document[page_number - 1].get_text("blocks")
+        page = document[page_number - 1]
+        if not pdfops._visible_chars(page, 1):
+            # No visible letter: the page is copied through and its hidden text dropped
+            # before translation (pipeline.prepare_document_state), so it adds nothing.
+            return 0, 0, 0, 0
+        blocks = page.get_text("blocks")
     texts = [
         str(block[4])
         for block in blocks

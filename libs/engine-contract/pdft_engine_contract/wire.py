@@ -64,6 +64,13 @@ class ProbeRequest(_Strict):
 class ProbePage(_Strict):
     number: PageNumber
     has_text_layer: bool
+    # A picture covers the page and no letter is visible: the scanned-page notice.
+    # A page with neither flag is blank or lines only and is kept as it is.
+    scanned: bool = False
+    # The typed words on a page that is mostly a photo (images cover at least half of it
+    # and fewer than 200 letters show), whitespace collapsed, cut near 120 characters. The
+    # pages step quotes them so the customer knows these are the only words translated.
+    photo_words: str | None = Field(default=None, max_length=200)
 
 
 class ProbeRejection(_Strict):

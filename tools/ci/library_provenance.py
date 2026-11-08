@@ -236,7 +236,7 @@ REFUND_SHAPES_RELEASE = {
 # was dropped, so a text field drawn as a picture keeps its picture, and writing a value
 # back unchanged drops nothing. Only strip_text differs from 89.0.16. The pin was derived
 # from the committed owner tree before the candidate record or any artifact was written.
-ADOPTED_RELEASE = {
+BARCODE_FIELDS_RELEASE = {
     "scope": "behavior-release", "version": "89.0.17",
     "release_id": "pdf-translate-89.0.17-barcode-fields",
     "adopted_owner_revision": "0b4e8576e00c9558cc4d84bc4eea98d16ba9d2c3",
@@ -244,11 +244,23 @@ ADOPTED_RELEASE = {
     "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
     "modules": 27,
 }
+# 2026-11-08 observation cache: a run remembers what it has observed in the source, so a
+# placement pass does not rebuild, save and reopen the same one-page probe again. Output is
+# identical. Only source_retention differs from 89.0.17. The pin was derived from the
+# committed owner tree before the candidate record or any artifact was written.
+ADOPTED_RELEASE = {
+    "scope": "behavior-release", "version": "89.0.18",
+    "release_id": "pdf-translate-89.0.18-observation-cache",
+    "adopted_owner_revision": "c7cbdb7601c0bea831a3960169dea714b6f39d9b",
+    "source_digest": "95896298e9851851ee9da7cee4f2e9fc72beeb1f91bfe216e2eae9342ef98745",
+    "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
+    "modules": 27,
+}
 DEFAULT_VERSION = ADOPTED_RELEASE["version"]
 MODULE_COUNTS = {"89.0.0": 26, "89.0.1": 27, "89.0.2": 27, "89.0.3": 27, "89.0.4": 27,
                  "89.0.5": 27, "89.0.6": 27, "89.0.7": 27, "89.0.8": 27, "89.0.9": 27,
                  "89.0.10": 27, "89.0.11": 27, "89.0.12": 27, "89.0.13": 27,
-                 "89.0.14": 27, "89.0.15": 27, "89.0.16": 27, "89.0.17": 27}
+                 "89.0.14": 27, "89.0.15": 27, "89.0.16": 27, "89.0.17": 27, "89.0.18": 27}
 PACKAGE_PREFIX = "libs/pdf-translate/pdf_translate/"
 PACKAGE_NAME = "pdf-translate"
 RECORD_KEYS = {

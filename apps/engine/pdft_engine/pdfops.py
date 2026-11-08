@@ -7,8 +7,8 @@ prepared drawing, or insertion-based translation implementation.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 
-TEXT_MIN_CHARS = 20
 THUMB_TARGET_WIDTH = 320
 MAX_ZOOM = 2.0
 GOLDEN_DIFF_ZOOM = 2.0
@@ -29,27 +29,105 @@ class PdfValidationError(Exception):
 
 
 INVISIBLE_TEXT_TYPE = 3  # get_texttrace "type" for render mode 3 (neither fill nor stroke)
+SCAN_IMAGE_COVER = 0.2  # share of the page that images must cover for a page to read as a scan
+# Low on purpose: a photo of a form placed with wide margins is still a scan, and erring this way
+# only gives a picture-only page the scanned-page notice it got before ruling A.
+PHOTO_COVER = 0.5  # share images must cover for a text page to read as mostly a photo
+PHOTO_WORDS_MAX_LETTERS = 200  # from this many visible letters on, it is a text page with a picture
+PHOTO_WORDS_CUT = 120  # the pages step quotes about this many characters
 
 
-def _has_text(page) -> bool:
+class PageKind(NamedTuple):
+    """How the upload probe sorts one page (Rodrigo's ruling A, 2026-11-02: picture first).
+
+    has_text: any visible letter, so it is translated (Rodrigo, 2026-11-03: a page with any
+    text at all can be translated). scanned: a picture covers the page and no letter is
+    visible, so it gets the scanned-page notice. Neither: blank or lines only, kept as is.
+    photo_words: on a text page that is mostly a photo, the typed words a reader sees, which
+    the pages step quotes as the only words translated there.
+    """
+
+    has_text: bool
+    scanned: bool
+    photo_words: str | None = None
+
+
+def _visible_chars(page, stop_at: int) -> int:
     # Only text a reader can see counts. An OCR'd scan carries its words as
     # invisible text over the picture, so get_text() alone would call it a text
     # page: it would be priced, and then the library's invisible-text check
     # (pdf_translate.strip_text.invisible_text_pages) would refuse it after
-    # payment. Counting visible characters sends it to the scanned-page notice
-    # at upload instead. That render check stays the backstop for text hidden
-    # in other ways, such as under an image.
+    # payment. That render check stays the backstop for text hidden in other
+    # ways, such as under an image.
     visible = 0
     for span in page.get_texttrace():
         if span["type"] == INVISIBLE_TEXT_TYPE or span["opacity"] <= 0:
             continue
         visible += sum(1 for char in span["chars"] if not chr(char[0]).isspace())
-        if visible >= TEXT_MIN_CHARS:
-            return True
-    return False
+        if visible >= stop_at:
+            break
+    return visible
 
 
-def probe(path: Path, max_pages: int) -> list[bool]:
+def _image_cover(page) -> float:
+    # A scanner photographs the paper, so a scan is a picture over the page. A blank or
+    # ruled page has none. Read from placements, so nothing is drawn.
+    area = page.rect.get_area()
+    if area <= 0:
+        return 0.0
+    covered = sum(
+        (page.rect & type(page.rect)(info["bbox"])).get_area() for info in page.get_image_info()
+    )
+    return min(covered / area, 1.0)
+
+
+def _visible_text(page) -> str:
+    # The letters a reader sees, in drawing order, whitespace collapsed. A PDF need not draw
+    # its spaces, so a gap wider than a third of the font size, or a new line, reads as one.
+    parts: list[str] = []
+    for span in page.get_texttrace():
+        if span["type"] == INVISIBLE_TEXT_TYPE or span["opacity"] <= 0:
+            continue
+        gap = span["size"] / 3
+        previous = None
+        for char in span["chars"]:
+            if previous is not None and (
+                char[2][0] - previous[3][2] > gap or abs(char[2][1] - previous[2][1]) > gap
+            ):
+                parts.append(" ")
+            parts.append(chr(char[0]))
+            previous = char
+        parts.append(" ")
+    return " ".join("".join(parts).split())
+
+
+def _photo_words(page) -> str | None:
+    if (
+        _image_cover(page) < PHOTO_COVER
+        or _visible_chars(page, PHOTO_WORDS_MAX_LETTERS) >= PHOTO_WORDS_MAX_LETTERS
+    ):
+        return None
+    words = _visible_text(page)
+    if len(words) > PHOTO_WORDS_CUT:
+        cut = words.rfind(" ", 0, PHOTO_WORDS_CUT)
+        words = words[: cut if cut > PHOTO_WORDS_CUT // 2 else PHOTO_WORDS_CUT - 1].rstrip() + "…"
+    return words or None
+
+
+def _page_kind(page, *, words: bool = False) -> PageKind:
+    # A scan with a typed line on it, such as a court filing stamp, is a text page: the
+    # stamp is translated and the picture stays as it is.
+    if _visible_chars(page, 1) > 0:
+        return PageKind(has_text=True, scanned=False,
+                        photo_words=_photo_words(page) if words else None)
+    return PageKind(has_text=False, scanned=_image_cover(page) >= SCAN_IMAGE_COVER)
+
+
+def _has_text(page) -> bool:
+    return _page_kind(page).has_text
+
+
+def probe_pages(path: Path, max_pages: int, *, words: bool = True) -> list[PageKind]:
     import pymupdf
 
     try:
@@ -66,7 +144,11 @@ def probe(path: Path, max_pages: int) -> list[bool]:
             raise PdfValidationError("zero_pages", value=0)
         if count > max_pages:
             raise PdfValidationError("too_many_pages", value=count, limit=max_pages)
-        return [_has_text(page) for page in document]
+        return [_page_kind(page, words=words) for page in document]
+
+
+def probe(path: Path, max_pages: int) -> list[bool]:
+    return [kind.has_text for kind in probe_pages(path, max_pages, words=False)]
 
 
 def page_size(pdf_path: Path, page_number: int) -> tuple[float, float]:
@@ -132,10 +214,32 @@ def field_inventory(pdf_path: Path) -> list[dict]:
     return inventory
 
 
+def _drop_hidden_text(page) -> None:
+    # A page with no visible letter, such as a scan the customer kept, is copied through as
+    # it is. Text it still carries is hidden, an OCR layer over the picture, and the library
+    # would print its translation over the picture. Only that text goes: pictures, drawings
+    # and form fields stay. Done in place, because moving pages between documents renames
+    # form fields.
+    import pymupdf
+
+    if _visible_chars(page, 1) or not page.get_text().strip():
+        return
+    page.add_redact_annot(page.rect)
+    page.apply_redactions(
+        images=pymupdf.PDF_REDACT_IMAGE_NONE,
+        graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+        text=pymupdf.PDF_REDACT_TEXT_REMOVE,
+    )
+    if page.get_text().strip():
+        raise ValueError("hidden text left on a page copied through")
+
+
 def write_page_subset_pdf(
     source_pdf_path: Path,
     kept_pages: list[int],
     out_path: Path,
+    *,
+    drop_hidden_text: bool = False,
 ) -> None:
     """Delete excluded pages from a source copy before native extraction."""
     import pymupdf
@@ -150,6 +254,9 @@ def write_page_subset_pdf(
             or kept_pages != sorted(kept_pages)
         ):
             raise ValueError("invalid selected page vector")
+        if drop_hidden_text:
+            for number in kept_pages:
+                _drop_hidden_text(document[number - 1])
         excluded = [
             index
             for index in range(document.page_count)
@@ -214,6 +321,7 @@ def page_count(pdf_path: Path) -> int:
 from pdft_engine.native_owner import on_native_thread as _on_native_thread  # noqa: E402
 
 probe = _on_native_thread(probe)
+probe_pages = _on_native_thread(probe_pages)
 page_size = _on_native_thread(page_size)
 render_thumbnail = _on_native_thread(render_thumbnail)
 render_for_golden_diff = _on_native_thread(render_for_golden_diff)

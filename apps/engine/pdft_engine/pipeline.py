@@ -791,7 +791,11 @@ def prepare_document_state(
     font_roles = skill_placement.resolve_font_roles(skill_tag)
     source_sha256 = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
     subset_path = root / "subset.pdf"
-    pdfops.write_page_subset_pdf(pdf_path, list(selected_pages), subset_path)
+    # A selected page with no visible letter (a scan the customer kept, a blank page) is
+    # copied through: its hidden text goes first, so nothing on it is translated.
+    pdfops.write_page_subset_pdf(
+        pdf_path, list(selected_pages), subset_path, drop_hidden_text=True
+    )
     document = skill_placement.prepare_document_translation(
         source_pdf=subset_path,
         workdir=root / "place",

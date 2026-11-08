@@ -951,6 +951,24 @@
           "minimum": 1,
           "title": "Number",
           "type": "integer"
+        },
+        "photo_words": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Photo Words"
+        },
+        "scanned": {
+          "default": false,
+          "title": "Scanned",
+          "type": "boolean"
         }
       },
       "required": [
