@@ -15,10 +15,12 @@ from pathlib import Path
 
 import pikepdf
 import pymupdf
+import pytest
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 
-from pdf_translate import run_extract, run_retypeset, run_strip
+from pdf_translate import GlyphError, run_extract, run_retypeset, run_strip
+from pdf_translate.verify import extract_actualtext
 from tests.test_source_retention import _target_font
 
 
@@ -164,3 +166,68 @@ def test_a_leading_unmapped_bullet_passes_through_alone_and_its_text_is_translat
     dark = sum(value < 128 for value in source)
     assert dark > 20
     assert sum(abs(a - b) > 64 for a, b in zip(source, delivered)) <= dark * 0.02
+
+
+def _symbol_source(path: Path, *, rotated: bool = False) -> None:
+    """A line, and a run of one symbol (U+F0B7) the source maps to Unicode but no face draws.
+
+    The symbol sets its character spacing outside BT, which source retention refuses to
+    vouch, so the run comes back as replayed source glyphs. Rotated, it is never replayed.
+    """
+    _source(path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        fonts = pdf.pages[0].Resources.Font
+        to_unicode = pdf.make_stream(
+            b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+            b"/CMapName /Adobe-Identity-UCS def /CMapType 2 def\n"
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+            b"1 beginbfchar <0001> <F0B7> endbfchar\n"
+            b"endcmap CMapName currentdict /CMap defineresource pop end end\n")
+        fonts.U.ToUnicode = to_unicode
+        matrix = b"0 1 -1 0 100 60 Tm" if rotated else b"1 0 0 1 78 130 Tm"
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /H 14 Tf 40 190 Td (Name of the applicant) Tj ET\n"
+            b"q 1 Tc BT /U 14 Tf " + matrix + b" <0001> Tj ET Q\n")
+        pdf.save(path.with_name(path.name + ".tmp"))
+    path.with_name(path.name + ".tmp").replace(path)
+
+
+def _build_symbol(tmp_path, *, rotated):
+    original, stripped = tmp_path / "original.pdf", tmp_path / "stripped.pdf"
+    _symbol_source(original, rotated=rotated)
+    run_strip(str(original), str(stripped))
+    extracted = run_extract(str(original), str(tmp_path))
+    run = [s for s in extracted.segments if s["text"].strip() == ""]
+    assert len(run) == 1 and run[0]["passthrough"]
+    face = _target_font(tmp_path / "target.ttf", chars=" Nombredl")
+    mapping = tmp_path / "translations.json"
+    mapping.write_text(json.dumps({
+        "fonts": {role: str(face) for role in ("regular", "bold", "italic", "bold_italic")},
+        "lang": "es", "translations": {"Name of the applicant": "Nombre del"},
+    }), encoding="utf-8")
+    output = tmp_path / "out.pdf"
+    result = run_retypeset(str(stripped), extracted.segments_path, str(mapping), str(output),
+                           original=str(original))
+    return run[0], result, output
+
+
+def test_a_painted_run_of_a_symbol_no_face_has_keeps_its_exact_text_in_actualtext(tmp_path):
+    # The visible shapes are the source glyphs. Its invisible search copy used to fail the
+    # whole job on the symbol, which no face has (Florida 12.901, France 2042, NYS-45).
+    run, result, output = _build_symbol(tmp_path, rotated=False)
+    rows = [row for row in result.warnings if row["kind"] == "search_text_actualtext"]
+    assert [(row["page"], row["segment_id"], row["codepoints"]) for row in rows] == [
+        (0, run["id"], ["U+F0B7"])]
+    with pymupdf.open(output) as document:
+        assert extract_actualtext(document[0]) == [""]
+        box = pymupdf.Rect(run["bbox"]) + (-2, -2, 2, 2)
+        painted = [d for d in document[0].get_drawings()
+                   if d["fill"] is not None and pymupdf.Rect(d["rect"]).intersects(box)]
+        assert painted, "the symbol's source glyph must still be painted"
+
+
+def test_a_visible_run_of_a_symbol_no_face_has_still_refuses_and_names_its_page(tmp_path):
+    with pytest.raises(GlyphError) as caught:
+        _build_symbol(tmp_path, rotated=True)
+    misses = caught.value.refusals["glyph_misses"]
+    assert [(item["char"], item["page"]) for item in misses] == [("", 0)]

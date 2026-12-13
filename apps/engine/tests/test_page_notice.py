@@ -165,3 +165,37 @@ def test_text_bearing_identifier_passthrough_only_page_is_not_marked_scanned(
     assert outcome.pages[0].page_flag_severity is None
     assert outcome.pages[0].blocks == []
     assert outcome.pages[0].page_source_text_flag is None
+
+
+def test_a_reply_equal_to_its_source_kept_as_printed_is_not_a_refund_line() -> None:
+    """Money: a skipped line marks the order `source_retained`, a full refund. "No" answered
+    "No" and refused its room is drawn as its source text, so the page reads as the reply
+    does. Only a refusal of room counts, and only a reply that came back as it was sent."""
+    def page(reply, kind="overflow_below_floor"):
+        occurrence = skill_placement.NativeOccurrence(
+            subset_page=0, native_id="n", duplicate_ordinal=0, original_page=1,
+            page_segment_ordinal=0, bbox=(575.0, 2.0, 587.0, 12.0), origin=(575.0, 10.0),
+            source_size=9.0, style_key="native-sha256:" + "a" * 64, core="No",
+            source_text="No", source_sha256="b" * 64,
+        )
+        prepared = SimpleNamespace(
+            selected_original_pages=(1,), native_occurrences=(occurrence,),
+            masked=(("No", SimpleNamespace(masked_text="No", table={})),),
+            masked_texts=("No",), tagged_lines=(), paragraphs=(), widget_only_texts=(),
+        )
+        result = SimpleNamespace(
+            outcomes=[skill_placement.CoreOutcome(
+                core="No", translation="No", outcome="left_in_original", ratio=None)],
+            reverted=frozenset({"No"}), retention_kinds={"No": kind},
+        )
+        return pipeline._occurrence_coverage(
+            prepared, result, None,
+            answered_as_printed=pipeline.cores_answered_as_printed(prepared, {"No": reply}),
+        )[0]
+
+    kept = page("No")
+    assert [unit.outcome for entry in kept.blocks for unit in entry.units] == ["fitted"]
+    assert kept.page_source_text_flag is None
+    for other in (page("Non"), page("No", kind="glyph_misses")):
+        assert [unit.outcome for entry in other.blocks for unit in entry.units] == ["skipped"]
+        assert other.page_source_text_flag == "page_text_left_in_source_language"

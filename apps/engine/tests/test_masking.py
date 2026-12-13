@@ -4,6 +4,9 @@ if a real fixture string is later found to slip through."""
 from pdft_engine.masking import (
     MASK_SLOTS_PER_BLOCK,
     MASK_TOKEN_RE,
+    MaskEntry,
+    SlotCounter,
+    _slot_id,
     find_missing_tokens,
     mask_block,
     unmask,
@@ -46,6 +49,69 @@ def test_number_stops_before_a_hyphenated_lowercase_word_but_keeps_ids_whole() -
         assert unmask(r.masked_text, r.table) == text
 
 
+def test_number_leaves_an_english_ordinal_ending_to_the_model() -> None:
+    """Z-9: loosened on purpose (ledger number-token-ordinal-ending-to-model);
+    every other code stays whole."""
+    cases = {
+        "the 5th of May": ["5"],
+        "on the 21st": ["21"],
+        "2nd floor": ["2"],
+        "the 3rd day": ["3"],
+        "12th grade.": ["12"],
+        "File 1ST copy": ["1ST"],
+        "5ths of it": ["5ths"],
+        "box 4th_line": ["4th_line"],
+        "the 4thQuarter": ["4thQuarter"],
+        "Form 1040-SR": ["1040-SR"],
+        "Code A1-bx92": ["1-bx92"],
+        "take 100mg at 10am": ["100mg", "10am"],
+        "File a 10-K": ["10-K"],
+        "a 401k plan": ["401k"],
+        "a 3D view": ["3D"],
+        "Form 1040EZ": ["1040EZ"],
+        "weigh 10g": ["10g"],
+        "item 18b": ["18b"],
+        "Call 1-800-MEDICARE": ["1-800-MEDICARE"],
+        "see 118.pdf": ["118.pdf"],
+        "section 300aa-26": ["300aa-26"],
+    }
+    for text, numbers in cases.items():
+        r = mask_block(text, dnt_terms=[])
+        got = [e.original_text for e in r.table.values() if e.category == "number"]
+        assert got == numbers, text
+        assert unmask(r.masked_text, r.table) == text
+
+
+def test_number_leaves_a_capitalised_word_joined_to_digits_to_the_model() -> None:
+    """Z-14 (ledger ac70-capitalised-word-stop): a capitalised word after a hyphen or
+    underscore goes to the AI; printed codes and field names stay whole."""
+    cases = {
+        "1490S-Patient's Request": ["1490S"],
+        "Layout 1_Page 1": ["1", "1"],
+        "Form 1040-SR": ["1040-SR"],
+        "File a 10-K": ["10-K"],
+        "ref A1-bx92": ["1-bx92"],
+        "Call 1-800-487-2778": ["1-800-487-2778"],
+        "Call 1-800-MEDICARE": ["1-800-MEDICARE"],
+        "Call 1-800-CDC-INFO": ["1-800-CDC-INFO"],
+        "section 300aa-26": ["300aa-26"],
+        "see 118.pdf": ["118.pdf"],
+        "see 2023_Report.pdf": ["2023_Report.pdf"],
+        "field PDF417BarCode1": ["417BarCode1"],
+        "32-page print edition": ["32"],
+        "the 5th of May": ["5"],
+        "weigh 10-Kg": ["10-Kg"],
+        "col 2_ofthe": ["2_ofthe"],
+        "no 9-Éclair": ["9"],
+        "see 2_Section.4": ["2", "4"],  # the 4 is its own number
+    }
+    for text, numbers in cases.items():
+        r = mask_block(text, dnt_terms=[])
+        got = [e.original_text for e in r.table.values() if e.category == "number"]
+        assert got == numbers, text
+        assert unmask(r.masked_text, r.table) == text
+
+
 def test_date_url_email_each_masked_and_round_trip() -> None:
     text = "Sent 2026-08-04 to jane@example.com, see https://example.com/report"
     r = mask_block(text, dnt_terms=[])
@@ -63,22 +129,64 @@ def test_classifier_order_glossary_then_numeric_then_url_then_email() -> None:
     assert not any(e.category == "number" for e in r.table.values())
 
 
-def test_mask_overflow_flagged_past_256_matches_remainder_left_unmasked() -> None:
-    text = " ".join(f"item{n}" for n in range(300))  # 300 numeric matches
+def test_a_thousand_figures_are_all_hidden_and_the_first_names_stay_as_they_were() -> None:
+    """tcq AC 67 (2026-12-13): no count limit. Until then the 257th match of a document went
+    to the model as plain digits. The first 676 names are the ones issued before; then three
+    letters, then four."""
+    text = " ".join(f"item{n}" for n in range(1000))  # 1,000 numeric matches
     r = mask_block(text, dnt_terms=[])
-    assert r.overflow is True
-    assert len(r.table) == MASK_SLOTS_PER_BLOCK
-    # First 256 matches (item0..item255) got a marker token in their place; the
-    # digit run itself is no longer literally present in the masked text.
-    assert "item0" not in r.masked_text
-    assert "item255" not in r.masked_text
-    # The 257th+ match (item256..item299) exhausted the 256-slot cap: left as
-    # literal, unmasked digits — the disclosed overflow remainder.
-    assert "item256" in r.masked_text
-    assert "item299" in r.masked_text
-    # Masking never loses information: the unmasked remainder was simply never
-    # touched, so unmask() still fully round-trips regardless of overflow.
+    assert r.overflow is False
+    assert not any(ch.isdigit() for ch in r.masked_text)
+    tokens = MASK_TOKEN_RE.findall(r.masked_text)
+    assert len(tokens) == len(set(tokens)) == len(r.table) == 1000
+    assert [tokens[n] for n in (0, 1, 26, 255, 675, 676, 677)] == [
+        "«aa»", "«ab»", "«ba»", "«jv»", "«zz»", "«bbb»", "«bbc»"]
     assert unmask(r.masked_text, r.table) == text
+    assert [_slot_id(n) for n in (676 + 4912, 676 + 4913, MASK_SLOTS_PER_BLOCK - 1)] == [
+        "zzz", "bbbb", "zzzz"]
+    assert MASK_SLOTS_PER_BLOCK == 89_110
+    # a long name holds no vowel (and no l, r, w, y), so no quoted word of a source has its shape
+    names = [_slot_id(n) for n in range(MASK_SLOTS_PER_BLOCK)]
+    assert len(set(names)) == MASK_SLOTS_PER_BLOCK
+    assert all(MASK_TOKEN_RE.fullmatch(f"«{name}»") for name in names)
+    assert not any(set(name) & set("aeioulrwy") for name in names[676:])
+    words = ("otro", "con", "oui", "para", "krk", "strč")
+    assert not any(MASK_TOKEN_RE.fullmatch(f"«{word}»") for word in words)
+
+
+def test_the_last_name_is_issued_and_the_next_value_overflows() -> None:
+    """The fail-safe stays: past the last name a value is left as printed and the flag is set."""
+    counter = SlotCounter(next_slot=MASK_SLOTS_PER_BLOCK - 1)
+    result = mask_block("Pay 12 or 34", [], counter=counter)
+    assert result.masked_text == "Pay «zzzz» or 34"
+    assert result.overflow is True
+    assert unmask(result.masked_text, result.table) == "Pay 12 or 34"
+
+
+def test_a_mark_between_two_digits_belongs_to_the_number() -> None:
+    """tcq AC 67 carried scope (2026-12-13): `1,250.00` is one token, not two around a visible
+    comma. The same for a colon or a slash; a mark followed by a space or a letter is not joined,
+    and the earlier stops (ordinal ending, hyphen-word, capitalised word) hold."""
+    cases = {
+        "1,250.00": ["1,250.00"],
+        "1.250,00": ["1.250,00"],
+        "6/12": ["6/12"],
+        "10:30": ["10:30"],
+        "n. 445/2000": ["445/2000"],
+        "Address1,4": ["1,4"],
+        "lines 3, 4": ["3", "4"],
+        "1A,2": ["1A", "2"],
+        "ratio 1:x": ["1"],
+        "5th, 32-page, 1490S-Patient's": ["5", "32", "1490S"],
+        "12/31/2026": ["12/31/2026"],
+        "Pay 1,250.00 by 10:30 on 1/2, lines 3, 4 and 5th": [
+            "1,250.00", "10:30", "1/2", "3", "4", "5",
+        ],
+    }
+    for text, hidden in cases.items():
+        r = mask_block(text, dnt_terms=[])
+        assert [e.original_text for e in r.table.values()] == hidden, text
+        assert unmask(r.masked_text, r.table) == text
 
 
 def test_tokens_match_the_pinned_visible_marker_shape() -> None:
@@ -339,3 +447,86 @@ def test_z_new_marker_shape_is_not_the_withdrawn_math_bracket() -> None:
     r = mask_block("Invoice #2026-01, due 2026-08-04, see https://x.test", dnt_terms=[])
     for token in r.table:
         assert "\u27e6" not in token and "\u27e7" not in token
+
+
+# -- Whole-value classifiers (2026-11-14, translation practice audit gap 7) ------------
+# The site promises web addresses stay exactly as they are and dates are never guessed
+# (apps/web/src/lib/content/refunds.ts REFUNDS_KEPT). Each case is one value that used
+# to leave partly unmasked, or as several tokens whose order nothing checks.
+
+def _tokens(text: str) -> list[tuple[str, str]]:
+    r = mask_block(text, dnt_terms=[])
+    assert unmask(r.masked_text, r.table) == text
+    return [(e.category, e.original_text) for e in r.table.values()]
+
+
+def test_an_email_a_web_address_and_a_slash_date_each_leave_as_one_token() -> None:
+    assert _tokens("Write to john123@example.com today") == [("email", "john123@example.com")]
+    assert _tokens("See https://www2.census.gov/geo/maps.") == [
+        ("url", "https://www2.census.gov/geo/maps")]
+    assert _tokens("Due 03/04/2026.") == [("date", "03/04/2026")]
+    assert _tokens("Born 4/15/26, filed 2026/04/15") == [
+        ("date", "4/15/26"), ("date", "2026/04/15")]
+
+
+def test_a_bare_www_address_is_masked_without_taking_the_words_glued_to_it() -> None:
+    text = "Go to www.irs.gov/Form1040\u2014the official site (WWW.SSA.GOV)."
+    r = mask_block(text, dnt_terms=[])
+    assert [(e.category, e.original_text) for e in r.table.values()] == [
+        ("url", "www.irs.gov/Form1040"), ("url", "WWW.SSA.GOV")]
+    assert "the official site" in r.masked_text          # still there to translate
+    assert unmask(r.masked_text, r.table) == text
+
+
+def test_a_fraction_and_a_longer_slash_run_are_not_dates() -> None:
+    cats = {c for c, _ in _tokens("Mix 1/2 cup, open 24/7, ratio 1/2/3/4")}
+    assert cats == {"number"}
+
+
+def test_f1_a_quoted_word_that_was_never_issued_stays_text_for_the_model() -> None:
+    """Ruling M-3 (BUILD-REVIEW-29): only text equal to an issued token hides."""
+    text = "Marque «de» ou «no» ici, 5 times"
+    r = mask_block(text, dnt_terms=[])
+    assert "«de»" in r.masked_text and "«no»" in r.masked_text
+    assert [e.original_text for e in r.table.values()] == ["5"]
+    assert unmask(r.masked_text, r.table) == text
+
+
+def test_f1_a_literal_an_earlier_block_holds_is_never_issued_to_a_later_one() -> None:
+    from pdft_engine.masking import SlotCounter
+    counter = SlotCounter()
+    first = mask_block("Write «aa» and", dnt_terms=[], counter=counter)
+    later = mask_block("12 in the box", dnt_terms=[], counter=counter)
+    assert "«aa»" in first.masked_text and "«aa»" not in later.table
+
+
+def test_m2_a_keep_word_holding_token_shaped_text_is_hidden_whole() -> None:
+    r = mask_block("ACME «tm» Corp", dnt_terms=["ACME «tm»"])
+    assert r.masked_text.endswith(" Corp") and "ACME" not in r.masked_text
+    assert [e.original_text for e in r.table.values()] == ["ACME «tm»"]
+
+
+def test_i1_unmask_replaces_in_one_pass_and_never_re_reads_replaced_text() -> None:
+    table = {"«aa»": MaskEntry("«ab»", "glossary"), "«ab»": MaskEntry("12", "number")}
+    assert unmask("«aa» and «ab»", table) == "«ab» and 12"
+    assert unmask("«ab» and «aa»", table) == "12 and «ab»"
+
+
+def test_f1_a_slot_id_issued_elsewhere_on_the_page_is_one_string_with_one_meaning() -> None:
+    from pdft_engine.masking import SlotCounter
+    counter = SlotCounter()
+    first = mask_block("Form 1040", dnt_terms=[], counter=counter)   # issues «aa»
+    other = mask_block("see «aa» and 2024", dnt_terms=[], counter=counter)
+    assert "«aa»" in first.table
+    assert not set(first.table) & set(other.table)
+    assert "«aa»" not in other.masked_text    # the literal is hidden behind a fresh token
+    assert unmask(other.masked_text, other.table) == "see «aa» and 2024"
+
+
+def test_f2_only_a_token_issued_somewhere_in_the_document_is_foreign() -> None:
+    from pdft_engine.masking import MaskEntry, find_foreign_tokens
+    table = {"«aa»": MaskEntry("1", "number")}
+    reply = "«aa» «ab» «zz»"
+    assert find_foreign_tokens(reply, table) == ["«ab»", "«zz»"]               # default: strict
+    assert find_foreign_tokens(reply, table, issued={"«aa»", "«ab»"}) == ["«ab»"]
+    assert find_foreign_tokens("«zz»", table, issued=set()) == []

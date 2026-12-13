@@ -67,6 +67,8 @@ class CallbackClient:
             else tuple(
                 TranslationResult(id=r.id, translation=r.translation) for r in reply.results
             ),
+            # E3: the note map beside the translations, by item id; empty when no result has one.
+            notes={r.id: r.note for r in reply.results or () if r.note is not None},
         )
 
 

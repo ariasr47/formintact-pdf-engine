@@ -33,17 +33,21 @@ def test_service_utilities_and_library_preparation_share_one_native_owner(tmp_pa
 
     class Page:
         rect = SimpleNamespace(width=320, height=400)
+        first_widget = None
+        first_annot = None
 
         def get_text(self, mode=None):
             observed.touch()
-            return [(0, 0, 0, 0, "A full line of source text for this document")] if mode else (
-                "A full line of source text for this document"
-            )
+            text = "A full line of source text for this document"
+            if mode == "rawdict":  # the unreadable-page test reads letters per font
+                chars = [{"c": c} for c in text]
+                return {"blocks": [{"lines": [{"spans": [{"font": "F", "chars": chars}]}]}]}
+            return [(0, 0, 0, 0, text)] if mode else text
 
         def get_texttrace(self):
             observed.touch()
             text = "A full line of source text for this document"
-            return [{"type": 0, "opacity": 1.0, "chars": [(ord(c),) for c in text]}]
+            return [{"type": 0, "opacity": 1.0, "font": "F", "chars": [(ord(c),) for c in text]}]
 
         def widgets(self):
             observed.touch()

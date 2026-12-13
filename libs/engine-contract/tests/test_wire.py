@@ -187,7 +187,7 @@ def test_wire_item_without_a_budget_keeps_todays_bytes():
 
 def test_prepare_response_round_trips_an_item_with_a_budget():
     body = {"prepared": PREP_HANDLE, "digest": DIGEST, "route": "japanese-library",
-            "target_lang": "Spanish", "pages": [1],
+            "target_lang": "Spanish", "pages": [1], "help_text_chars": 0,
             "requests": [{"request_index": 0, "items": [{"id": "0", "text": "a", "budget": 40},
                                                         {"id": "1", "text": "b"}]}]}
     parsed = PrepareResponse.model_validate(body)
@@ -225,3 +225,29 @@ def test_snapshot_lists_count_preflight_as_optional():
     defs = json.loads(snapshot.read_text(encoding="utf-8"))["$defs"]
     assert "CountPreflight" in defs
     assert "preflight" not in defs["CountResponse"]["required"]
+
+
+def test_tcq_note_is_omitted_when_null_and_closed():
+    from pdft_engine_contract.wire import WireResult
+    assert WireResult(id="0", translation="x").model_dump_json() == '{"id":"0","translation":"x"}'
+    assert '"note":"kept_as_original"' in WireResult(
+        id="0", translation="x", note="kept_as_original").model_dump_json()
+    with pytest.raises(ValidationError):
+        WireResult(id="0", translation="x", note="kept")
+
+
+def test_tcq_prepare_response_requires_help_text_chars():
+    body = {"prepared": PREP_HANDLE, "digest": DIGEST, "route": "japanese-library", "target_lang": "Spanish",
+            "pages": [1], "requests": [{"request_index": 0, "items": [{"id": "0", "text": "x"}]}]}
+    with pytest.raises(ValidationError):
+        PrepareResponse.model_validate(body)                      # AC 60: missing is refused, never 0
+    assert PrepareResponse.model_validate({**body, "help_text_chars": 0}).help_text_chars == 0
+    with pytest.raises(ValidationError):
+        PrepareResponse.model_validate({**body, "help_text_chars": -1})
+
+
+def test_tcq_added_meaning_pattern():
+    from pdft_engine_contract.grammar import ADDED_MEANING_RE
+    assert ADDED_MEANING_RE.findall("IRS (= Servicio de Impuestos) and SSN (=número)") == [
+        "(= Servicio de Impuestos)", "(=número)"]
+    assert ADDED_MEANING_RE.findall("a (= b (c) d) e (= open") == []   # nested or unclosed: the stated miss

@@ -13,6 +13,7 @@ import hashlib
 import io
 import math
 import unicodedata
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 
@@ -1648,57 +1649,74 @@ def _blank(ch):
     return ch.isspace() or unicodedata.category(ch) == 'Cc'
 
 
-def _replay_one(segment, glyphs, fills, area, turn):
-    """The glyphs that draw ``segment``, or the reason they cannot be kept.
+class _Binder:
+    """The four tests that bind a glyph to a run, and where a glyph lies along that run.
 
     A glyph belongs to the run when its origin is inside the run's box and on
     its baseline: tight leading puts the next line's baseline inside the box.
-    Bound glyphs must then account for the run's characters exactly.
     """
-    origin = pymupdf.Point(segment['origin']) * turn
-    direction = pymupdf.Point(segment.get('dir') or (1., 0.)) * pymupdf.Matrix(
-        turn.a, turn.b, turn.c, turn.d, 0, 0)
-    length = math.hypot(direction.x, direction.y) or 1.
-    across = max(.5, .4 * float(segment.get('size') or 0.))
 
-    def on_baseline(point):
-        dx, dy = point[0] - origin.x, point[1] - origin.y
-        return abs(dx * direction.y - dy * direction.x) / length <= across
+    def __init__(self, segment, turn, area):
+        self.area = area
+        self.origin = pymupdf.Point(segment['origin']) * turn
+        self.direction = pymupdf.Point(segment.get('dir') or (1., 0.)) * pymupdf.Matrix(
+            turn.a, turn.b, turn.c, turn.d, 0, 0)
+        self.length = math.hypot(self.direction.x, self.direction.y) or 1.
+        self.across = max(.5, .4 * float(segment.get('size') or 0.))
+        self.size = float(segment.get('size') or 0.)
+        # Where the run ends along its own direction. A glyph starts before that:
+        # the next run's first glyph can start exactly at this box's far edge, as
+        # when one word is split into two runs (dogfood 2026-10-10, opm-sf2809
+        # `e` + `nroll ...`), and must not be bound to this one.
+        box = pymupdf.Rect(segment['bbox']) * turn
+        along = [((x - self.origin.x) * self.direction.x + (y - self.origin.y) * self.direction.y) / self.length
+                 for x, y in ((box.x0, box.y0), (box.x1, box.y0), (box.x0, box.y1), (box.x1, box.y1))]
+        self.start, self.end = min(along), max(along)
 
-    # Where the run ends along its own direction. A glyph starts before that:
-    # the next run's first glyph can start exactly at this box's far edge, as
-    # when one word is split into two runs (dogfood 2026-10-10, opm-sf2809
-    # `e` + `nroll ...`), and must not be bound to this one.
-    box = pymupdf.Rect(segment['bbox']) * turn
-    end = max(((x - origin.x) * direction.x + (y - origin.y) * direction.y) / length
-              for x, y in ((box.x0, box.y0), (box.x1, box.y0), (box.x0, box.y1), (box.x1, box.y1)))
+    def position(self, glyph):
+        dx, dy = glyph['origin'][0] - self.origin.x, glyph['origin'][1] - self.origin.y
+        return ((dx * self.direction.x + dy * self.direction.y) / self.length,
+                (dx * self.direction.y - dy * self.direction.x) / self.length)
 
-    def before_end(point):
-        return ((point[0] - origin.x) * direction.x + (point[1] - origin.y) * direction.y) / length < end - .05
+    def __call__(self, glyph):
+        point = glyph['origin']
+        if not _inside((*point, *point), self.area, 0.):
+            return False
+        along, across = self.position(glyph)
+        if abs(across) > self.across or not along < self.end - .05:
+            return False
+        return self.written_along(glyph)
 
-    # Written along the run: a glyph of another line that crosses this baseline
-    # (a diagonal watermark over the text, cms-1490s-en) is not this run's.
-    def along(glyph):
-        dx, dy = glyph.get('dir') or (direction.x / length, direction.y / length)
-        return (dx * direction.x + dy * direction.y) / length > .9
+    def written_along(self, glyph):
+        # Written along the run: a glyph of another line that crosses this baseline
+        # (a diagonal watermark over the text, cms-1490s-en) is not this run's.
+        dx, dy = glyph.get('dir') or (self.direction.x / self.length, self.direction.y / self.length)
+        return (dx * self.direction.x + dy * self.direction.y) / self.length > .9
 
-    bound = [glyph for glyph in glyphs if _inside((*glyph['origin'], *glyph['origin']), area, 0.) and
-             on_baseline(glyph['origin']) and before_end(glyph['origin']) and along(glyph)]
+
+def _key(glyph):
+    return (glyph['gid'], round(glyph['origin'][0], 3), round(glyph['origin'][1], 3))
+
+
+def _bound(binder, glyphs):
+    bound = [glyph for glyph in glyphs if binder(glyph)]
     # A fill-and-stroke run (Tr 2) paints each glyph twice; its fill is the
     # glyph. A glyph that is only stroked keeps its own record and refuses.
-    filled = {(glyph['gid'], round(glyph['origin'][0], 3), round(glyph['origin'][1], 3))
-              for glyph in bound if glyph['kind'] == 'fill'}
-    bound = [glyph for glyph in bound if not (
-        glyph['kind'] == 'stroke' and
-        (glyph['gid'], round(glyph['origin'][0], 3), round(glyph['origin'][1], 3)) in filled)]
-    # A control character is matched like a space on both sides: a broken
-    # ToUnicode maps a bullet box to U+0007 for the extractor while MuPDF reports
-    # the same glyph as a space (dogfood 2026-10-10, vis-ja-flu `医療...`).
-    expected = sorted(ch for ch in str(segment.get('text') or '') if not _blank(ch))
-    seen = sorted(chr(glyph['ucs']) if 0 < glyph['ucs'] <= 0x10FFFF else UNMAPPED
-                  for glyph in bound if not (0 < glyph['ucs'] <= 0x10FFFF and _blank(chr(glyph['ucs']))))
-    if seen != expected:
-        return None, 'unbound-glyphs'
+    filled = {_key(glyph) for glyph in bound if glyph['kind'] == 'fill'}
+    return [glyph for glyph in bound if not (glyph['kind'] == 'stroke' and _key(glyph) in filled)]
+
+
+def _char(glyph):
+    return chr(glyph['ucs']) if 0 < glyph['ucs'] <= 0x10FFFF else UNMAPPED
+
+
+def _seen(bound):
+    return [_char(glyph) for glyph in bound
+            if not (0 < glyph['ucs'] <= 0x10FFFF and _blank(chr(glyph['ucs'])))]
+
+
+def _drawable(bound, fills):
+    """The bound glyphs that are painted, or why they cannot be kept."""
     drawn = [glyph for glyph in bound if glyph['kind'] != 'ignore']
     for glyph in drawn:
         if glyph['unsafe']:
@@ -1715,11 +1733,140 @@ def _replay_one(segment, glyphs, fills, area, turn):
     return drawn, None
 
 
+def _letters(segment, by_glyph=False):
+    """The characters a run must account for: its declared text, or with ``by_glyph`` the
+    run as its font names its glyphs (``glyph_text``) when the extractor recorded one."""
+    return str((segment['glyph_text'] if by_glyph and 'glyph_text' in segment
+                else segment.get('text')) or '')
+
+
+def _replay_one(segment, glyphs, fills, area, turn, *, by_glyph=False):
+    """The glyphs that draw ``segment``, or the reason they cannot be kept.
+
+    Bound glyphs must account for the run's characters exactly.
+    """
+    bound = _bound(_Binder(segment, turn, area), glyphs)
+    # A control character is matched like a space on both sides: a broken
+    # ToUnicode maps a bullet box to U+0007 for the extractor while MuPDF reports
+    # the same glyph as a space (dogfood 2026-10-10, vis-ja-flu `医療...`).
+    expected = sorted(ch for ch in _letters(segment, by_glyph) if not _blank(ch))
+    if sorted(_seen(bound)) != expected:
+        return None, 'unbound-glyphs'
+    return _drawable(bound, fills)
+
+
+def _replay_accounted(segment, glyphs, fills, area, turn, others, reserved=None, *, by_glyph=False):
+    """A second chance for a run whose box holds a neighbour's glyph or misses one of its own.
+
+    ``others`` is ``(segment, binder)`` for every run on the page. A1, A2: a glyph beyond the
+    run's characters is taken off when it is drawn invisibly, or when exactly one other run
+    binds it and needs that character. A3: a character still missing is reached for among the
+    filled glyphs on this baseline within one font size of the box that no other run binds,
+    and only when exactly the needed number is found. A4: the characters must then match
+    exactly and the glyphs must still be drawable, or the run refuses as before.
+    The candidates for a character are its invisible glyphs and every visible glyph that any
+    other run binds; the run refuses unless they are exactly as many as the surplus and each
+    visible one has one claimant that needs the character: no one can say which one is its
+    own. ``reserved`` holds the keys (glyph id and origin) of glyphs an earlier run reached for,
+    in this call or an earlier one on the same page; a glyph in it is
+    never reached again, and this run's own reach is added to it on success.
+    Returns ``(drawn, reason, detail)``.
+    """
+    binder = _Binder(segment, turn, area)
+    rivals = [(other, found) for other, found in others if other is not segment]
+
+    def claimants(glyph):
+        return [other for other, found in rivals if found(glyph)]
+
+    def needs(other, char):
+        return any(ch == char for ch in _letters(other, by_glyph) if not _blank(ch))
+
+    bound = _bound(binder, glyphs)
+    expected = Counter(ch for ch in _letters(segment, by_glyph) if not _blank(ch))
+    reserved = reserved if reserved is not None else set()
+    taken = set()
+    for char, surplus in (Counter(_seen(bound)) - expected).items():
+        candidates = []
+        for glyph in bound:
+            if _char(glyph) != char:
+                continue
+            if glyph['kind'] == 'ignore':
+                candidates.append(glyph)
+                continue
+            owners = claimants(glyph)
+            if not owners:
+                continue
+            if len(owners) != 1 or not needs(owners[0], char):
+                return None, 'unbound-glyphs', {'removed': len(taken), 'reached': 0}
+            candidates.append(glyph)
+        if len(candidates) != surplus:
+            return None, 'unbound-glyphs', {'removed': len(taken), 'reached': 0}
+        taken.update(id(glyph) for glyph in candidates)
+    bound = [glyph for glyph in bound if id(glyph) not in taken]
+    mine, reached, reaching = {id(glyph) for glyph in bound}, 0, set()
+    for char, need in (expected - Counter(_seen(bound))).items():
+        found = []
+        for glyph in glyphs:
+            if (id(glyph) in mine or _key(glyph) in reserved or _char(glyph) != char
+                    or glyph['kind'] != 'fill'):
+                continue
+            along, across = binder.position(glyph)
+            if abs(across) > binder.across or not binder.start - binder.size <= along <= binder.end + binder.size:
+                continue
+            if not binder.written_along(glyph) or claimants(glyph):
+                continue
+            found.append(glyph)
+        if len(found) == need:
+            bound += found
+            reached += need
+            reaching.update(_key(glyph) for glyph in found)
+    detail = {'removed': len(taken), 'reached': reached}
+    if Counter(_seen(bound)) != expected:
+        return None, 'unbound-glyphs', detail
+    drawn, reason = _drawable(bound, fills)
+    if reason is None:
+        reserved.update(reaching)
+    return drawn, reason, detail
+
+
 def _format(value):
     return format(value, '.4f').rstrip('0').rstrip('.') or '0'
 
 
-def replay_unmapped(source, target, page_number, segments):
+def _paint(shape, drawn):
+    to_pdf = shape.ipctm
+    for glyph in drawn:
+        if not glyph['ops']:
+            continue
+        parts = []
+        for op in glyph['ops']:
+            if op[0] == 'h':
+                parts.append('h')
+                continue
+            points = [pymupdf.Point(op[i], op[i+1]) * to_pdf for i in range(1, len(op), 2)]
+            parts.append(' '.join(f'{_format(p.x)} {_format(p.y)}' for p in points) + ' ' + op[0])
+        shape.draw_cont = '\n'.join(parts) + '\n'
+        shape.finish(color=None, fill=glyph['rgb'], closePath=False)
+
+
+def _note_glyph_row(rows, page_number, segment, drawn, *, accounted):
+    """One row for a run kept by the glyph names of its font: what was painted and which
+    characters the declared text and the glyph names disagree on (code points)."""
+    if rows is None:
+        return
+    declared, named = Counter(_letters(segment)), Counter(_letters(segment, True))
+
+    def codes(counts):
+        return [f'U+{ord(ch):04X}' for ch in sorted(counts.elements()) if not _blank(ch)]
+
+    rows.append({'page': page_number, 'segment_id': segment.get('id'),
+                 'core': segment.get('core'), 'accounted': accounted,
+                 'painted': len(drawn), 'declared_only': codes(declared - named),
+                 'glyph_only': codes(named - declared)})
+
+
+def replay_unmapped(source, target, page_number, segments, *, page_segments=None, accounted=None,
+                    by_glyph_text=False, replayed_by_glyph=None, reserved=None):
     """Draw, as filled outlines, the source glyphs of runs that have no Unicode.
 
     A run the source font cannot map to Unicode extracts as U+FFFD. Redrawn
@@ -1729,6 +1876,20 @@ def replay_unmapped(source, target, page_number, segments):
     the stripped page ``target``. Returns ``(kept, refused)``: the ids of the segments
     drawn, and one row per segment whose glyphs cannot be vouched as plain
     filled outlines; that run is not drawn at all, and the caller reports it.
+
+    Given ``page_segments`` (every run on the page), a run refused with
+    ``unbound-glyphs`` gets one more try, accounted against its neighbours
+    (``_replay_accounted``); each run that succeeds adds a row to ``accounted``.
+
+    With ``by_glyph_text``, a run refused with ``unbound-glyphs`` that carries ``glyph_text``
+    (the run as its font names its glyphs, where that differs from the declared text) is
+    checked once more against that text by the same exact rule, in the same order: exact,
+    exact by glyph names, accounted, accounted by glyph names. Each success by glyph names adds a
+    row to ``replayed_by_glyph``. A refusal row says under ``glyph_names_reason`` why the
+    glyph-name try refused when that is not ``unbound-glyphs`` again.
+
+    ``reserved`` is the caller's set of glyphs already reached for on this page; two calls
+    for one page share it, so no glyph is reached for twice.
     """
     mupdf = pymupdf.mupdf
     refused = []
@@ -1747,27 +1908,67 @@ def replay_unmapped(source, target, page_number, segments):
                         'core': segment.get('core'), 'reason': 'unreadable-content'}
                        for segment in segments]
     shape = target.new_shape()
-    to_pdf = shape.ipctm
     kept = set()
+    retry = []
     for segment, area in zip(segments, areas):
         drawn, reason = _replay_one(segment, log.glyphs, log.fills, area, turn)
+        if reason == 'unbound-glyphs' and by_glyph_text and 'glyph_text' in segment:
+            drawn2, reason2 = _replay_one(segment, log.glyphs, log.fills, area, turn, by_glyph=True)
+            if reason2 is None:
+                _paint(shape, drawn2)
+                kept.add(id(segment))
+                _note_glyph_row(replayed_by_glyph, page_number, segment, drawn2, accounted=False)
+                continue
+        else:
+            reason2 = None
         if reason is not None:
             refused.append({'page': page_number, 'segment_id': segment.get('id'),
-                            'core': segment.get('core'), 'reason': reason})
+                            'core': segment.get('core'), 'reason': reason,
+                            **({'glyph_names_reason': reason2}
+                               if reason2 not in (None, 'unbound-glyphs') else {})})
+            if reason == 'unbound-glyphs' and page_segments is not None:
+                retry.append((segment, area, len(refused) - 1))
             continue
-        for glyph in drawn:
-            if not glyph['ops']:
-                continue
-            parts = []
-            for op in glyph['ops']:
-                if op[0] == 'h':
-                    parts.append('h')
-                    continue
-                points = [pymupdf.Point(op[i], op[i+1]) * to_pdf for i in range(1, len(op), 2)]
-                parts.append(' '.join(f'{_format(p.x)} {_format(p.y)}' for p in points) + ' ' + op[0])
-            shape.draw_cont = '\n'.join(parts) + '\n'
-            shape.finish(color=None, fill=glyph['rgb'], closePath=False)
+        _paint(shape, drawn)
         kept.add(id(segment))
+    if retry:
+        # One more glyph log, over each run's box grown by its font size, so a glyph
+        # just outside the box can be reached for. Refusal rows keep their order.
+        grown = [tuple(pymupdf.Rect(area) + (-size, -size, size, size))
+                 for size, area in ((float(segment.get('size') or 0.), area)
+                                    for segment, area, _ in retry)]
+        second = _GlyphLog(grown)
+        try:
+            mupdf.fz_run_page_contents(page.this, second, mupdf.FzMatrix(), mupdf.FzCookie())
+        except Exception as exc:  # noqa: BLE001
+            second.failure = second.failure or exc
+        if second.failure is None:
+            others = [(other, _Binder(other, turn, tuple(pymupdf.Rect(other['bbox']) * turn + (-.5, -.5, .5, .5))))
+                      for other in page_segments if other.get('bbox')]
+            reserved = reserved if reserved is not None else set()
+            for segment, area, index in retry:
+                drawn, reason, detail = _replay_accounted(
+                    segment, second.glyphs, second.fills, area, turn, others, reserved)
+                if reason is not None and by_glyph_text and 'glyph_text' in segment:
+                    drawn, reason, detail = _replay_accounted(
+                        segment, second.glyphs, second.fills, area, turn, others, reserved,
+                        by_glyph=True)
+                    if reason is None:
+                        _paint(shape, drawn)
+                        kept.add(id(segment))
+                        refused[index] = None
+                        _note_glyph_row(replayed_by_glyph, page_number, segment, drawn,
+                                        accounted=True)
+                        continue
+                if reason is not None:
+                    continue  # the first refusal reason stays on the row
+                _paint(shape, drawn)
+                kept.add(id(segment))
+                refused[index] = None
+                if accounted is not None:
+                    accounted.append({'page': page_number, 'segment_id': segment.get('id'),
+                                      'core': segment.get('core'), **detail})
+            refused = [row for row in refused if row is not None]
     shape.commit(overlay=True)
     return kept, refused
 

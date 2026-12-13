@@ -11,8 +11,14 @@ from pdft_engine.preflight import letter_counts
 __all__ = ["BillableUnits", "count_billable_units", "count_pages"]
 
 
-def _page_stats(pdf_path: Path, page_number: int) -> tuple[int, int, int, int]:
+def _page_stats(
+    pdf_path: Path, page_number: int, unreadable: bool = False
+) -> tuple[int, int, int, int]:
     import pymupdf
+
+    if unreadable:
+        # Never priced (ruling unreadable-page-sorted-like-a-scan (1)): kept as printed.
+        return 0, 0, 0, 0
 
     with pymupdf.open(pdf_path) as document:
         page = document[page_number - 1]
@@ -31,7 +37,8 @@ def _page_stats(pdf_path: Path, page_number: int) -> tuple[int, int, int, int]:
 
 
 def count_billable_units(pdf_path: Path, kept_pages: list[int]) -> BillableUnits:
-    per_page = [_page_stats(pdf_path, page)[:2] for page in kept_pages]
+    found = pdfops.unreadable_pages(pdf_path, strict=True)
+    per_page = [_page_stats(pdf_path, page, page in found)[:2] for page in kept_pages]
     return BillableUnits(
         source_chars=sum(chars for chars, _blocks in per_page),
         text_block_count=sum(blocks for _chars, blocks in per_page),
@@ -48,9 +55,10 @@ def count_pages(
     text_blocks = 0
     letters = rtl = 0
     observations: list[tuple[int, int, bool, int]] = []
+    found = pdfops.unreadable_pages(pdf_path, strict=True)
     for page in pages:
         try:
-            chars, blocks, page_letters, page_rtl = _page_stats(pdf_path, page)
+            chars, blocks, page_letters, page_rtl = _page_stats(pdf_path, page, page in found)
         except Exception:
             observations.append((page, 0, True, 0))
             continue

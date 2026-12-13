@@ -61,7 +61,13 @@ from pdf_translate.extract_segments import FIELD_MARK
 from pdf_translate.retypeset import story_text
 from pdf_translate.strip_text import widget_text_scaffold
 
-from pdft_engine import field_overlap, fit_budget, skill_identifiers, skill_widgets
+from pdft_engine import (
+    added_meaning,
+    field_overlap,
+    fit_budget,
+    skill_identifiers,
+    skill_widgets,
+)
 from pdft_engine.masking import (
     MASK_TOKEN_RE,
     MaskResult,
@@ -248,6 +254,14 @@ class PlacementResult:
     # page. A core with no entry here (the document title, an outline entry)
     # was never read from any page and attributes to none.
     core_pages: dict[str, frozenset[int]] = field(default_factory=dict)
+    # Page safety net (ledger `stuck-line-costs-only-itself`): subset pages (0-based)
+    # delivered as printed because they could not be settled. Internal, not a wire type.
+    kept_pages: frozenset[int] = frozenset()
+    # Z-13 note gate: item text sent -> the item's kept form (each added meaning in plain
+    # parentheses) when its reply added a meaning to its source; None when no meaning of it
+    # can print (never reached the strip step, or every added span is empty or holds a digit).
+    # Recorded once, before any placement round, and never changed.
+    meaning_forms: dict[str, str | None] = field(default_factory=dict)
 
     @property
     def placed(self) -> int:
@@ -335,7 +349,7 @@ def _field_core(rows: list[dict]) -> str | None:
     if len(found) != 1:
         return None
     value = found.pop()
-    return value if isinstance(value, str) and value.count(FIELD_MARK) == 1 else None
+    return value if isinstance(value, str) and value.count(FIELD_MARK) >= 1 else None
 
 
 def _drawing_labels(segments) -> set[str]:
@@ -683,6 +697,153 @@ def _split_bold_answer(answer: str) -> tuple[str, str | None]:
     if valid:
         return bare, answer
     return _ANY_TAG.sub("", answer).replace("<", "").replace(">", ""), None
+
+
+# A paragraph wraps by word, so its lines never fill to their sum: only this share of the
+# summed room counts when a paragraph's added meanings are judged to fit. A first guess; an
+# overflow is retried without the meaning (E-1); BX item 5 measures it.
+_PARAGRAPH_WRAP_ALLOWANCE = 0.9
+
+
+def _record_meaning_forms(
+    forms, *, translations, kept_source, tagged_lines, masked, paragraphs, para_text,
+) -> None:
+    """Z-13: for each item whose settled, unmasked reply adds a meaning to its source, record
+    its kept form under the item text sent, before the strip step (and so any placement round)
+    changes anything. The key is the one `_note_item_maps` uses."""
+    in_groups = {c for i in para_text for c in paragraphs[i].cores}
+    for core, text in translations.items():
+        if core in kept_source or core in in_groups or not added_meaning.has_mark(text):
+            continue
+        plain = _BOLD_TAG.sub("", text)
+        if added_meaning.added_spans(plain, core):
+            forms[tagged_lines.get(core) or masked[core].masked_text] = (
+                added_meaning.printable_kept_form(plain, core)
+            )
+    for index, (text, _tagged) in para_text.items():
+        source = " ".join(paragraphs[index].lines)
+        if added_meaning.has_mark(text) and added_meaning.added_spans(text, source):
+            forms[paragraphs[index].item_text] = added_meaning.printable_kept_form(text, source)
+
+
+def _strip_added_meanings(
+    *, translations, kept_source, markup_cores, bold_cores, paragraphs, para_text,
+    active_merges, field_rows, page_pdf, right_cores, font, settled=(0, 0),
+) -> added_meaning.MeaningFallback:
+    """E2 / AC 58: remove the `(= ...)` marks from the translations, before the first
+    placement. The fit test here is a first guess: each kept meaning's text without it is
+    returned (E-1), and the loop places that instead when the library refuses the line. A
+    strict no-op for a document whose translations hold no `(=`: nothing is touched and
+    the fallback is empty. `settled` is (foreign tokens removed, spans protected) from
+    `added_meaning.settle_tokens`, for the count line only."""
+    fallback = added_meaning.MeaningFallback(lines={}, groups={})
+    in_groups = {c for i in para_text for c in paragraphs[i].cores}
+    lines = [
+        c for c, t in translations.items()
+        if c not in kept_source and c not in in_groups and added_meaning.has_mark(t)
+    ]
+    groups = [i for i, (text, _tagged) in para_text.items() if added_meaning.has_mark(text)]
+    if not lines and not groups:
+        if any(settled):
+            added_meaning.log_counts(
+                lines=0, kept=0, dropped=0, mark_form=0,
+                foreign_removed=settled[0], protected=settled[1],
+            )
+        return fallback
+    import fitz
+
+    def load(role: str):
+        path = font.get(role) if isinstance(font, dict) else (font if role == "regular" else None)
+        if path is None:
+            return None
+        try:
+            return fitz.Font(fontfile=str(path))
+        except Exception:  # noqa: BLE001 -- no measurable face: meanings are dropped
+            return None
+
+    face = load("regular")
+    # Bold lines are measured with the bold face where the role set has one: a first guess
+    # that gives fewer retries (review E-1, first row).
+    bold_face = load("bold") if face is not None and set(lines) & bold_cores else None
+    rows_of: dict[str, list[dict]] = {}
+    for row in field_rows:
+        rows_of.setdefault(row["core"], []).append(row)
+    wanted = [r for c in lines for r in rows_of.get(c, ())]
+    wanted += [r for i in groups for c in paragraphs[i].cores for r in rows_of.get(c, ())]
+    rooms: dict[int, float] = {}
+    if face is not None and wanted:
+        measured = fit_budget.line_rooms(
+            source_pdf=page_pdf, segments=field_rows,
+            merge_rows=[
+                (g.subset_page, [r for r in field_rows
+                                 if r["page"] == g.subset_page and r.get("core") in g.cores])
+                for g in paragraphs
+            ],
+            right_cores=set(right_cores), rows=wanted,
+        )
+        if measured is not None:
+            rooms = {id(r): room for r, room in zip(wanted, measured, strict=True)}
+
+    def line_test(core: str):
+        rows = rows_of.get(core)
+        if face is None or not rows or any(id(r) not in rooms for r in rows):
+            return None
+        row = min(rows, key=lambda r: rooms[id(r)])
+        return added_meaning.line_fit(
+            face=bold_face if core in bold_cores and bold_face is not None else face,
+            room=rooms[id(row)], size=float(row["size"]), marker=fit_budget.marker_dx(row),
+        )
+
+    def group_test(index: int):
+        rows = [r for c in paragraphs[index].cores for r in rows_of.get(c, ())]
+        if face is None or not rows or any(id(r) not in rooms for r in rows):
+            return None
+        room = sum(rooms[id(r)] for r in rows) * _PARAGRAPH_WRAP_ALLOWANCE
+        size = float(rows[0]["size"])
+        return lambda text: face.text_length(text, fontsize=size) <= room
+
+    def tagged_of(tagged: str | None, *, keep: bool, text: str) -> str | None:
+        if tagged is None:
+            return None
+        tagged = added_meaning.render(tagged, keep=keep)
+        return tagged if _BOLD_TAG.sub("", tagged) == text else None
+
+    kept = dropped = mark_form = 0
+    for core in lines:
+        original = translations[core]
+        if core in markup_cores:
+            plain = _BOLD_TAG.sub("", original)
+            result = added_meaning.strip(plain, line_test(core))
+            translations[core] = added_meaning.render(original, keep=result.kept)
+        else:
+            result = added_meaning.strip(original, line_test(core))
+            translations[core] = result.text
+        if result.kept:
+            fallback.lines[core] = added_meaning.render(original, keep=False)
+        kept += result.spans if result.kept else 0
+        dropped += 0 if result.kept else result.spans
+        mark_form += result.mark_form
+    for index in groups:
+        text, tagged = para_text[index]
+        result = added_meaning.strip(text, group_test(index))
+        group = paragraphs[index]
+        pieces = _distribute(result.text, group.lines)
+        for core, piece in zip(group.cores, pieces, strict=True):
+            translations[core] = piece
+        active_merges[index]["html"] = _merge_html(
+            result.text, group, tagged_of(tagged, keep=result.kept, text=result.text)
+        )
+        if result.kept:
+            bare = added_meaning.render(text, keep=False)
+            fallback.groups[index] = (bare, tagged_of(tagged, keep=False, text=bare))
+        kept += result.spans if result.kept else 0
+        dropped += 0 if result.kept else result.spans
+        mark_form += result.mark_form
+    added_meaning.log_counts(
+        lines=len(lines) + len(groups), kept=kept, dropped=dropped, mark_form=mark_form,
+        foreign_removed=settled[0], protected=settled[1],
+    )
+    return fallback
 
 
 def _distribute(text: str, lines: tuple[str, ...]) -> list[str]:
@@ -1053,12 +1214,12 @@ def _cell_stacks(
     return stacks
 
 
-def _token_clean(text: str, table: dict) -> bool:
-    return not (find_missing_tokens(text, table) or find_foreign_tokens(text, table))
+def _token_clean(text: str, table: dict, issued=None) -> bool:
+    return not (find_missing_tokens(text, table) or find_foreign_tokens(text, table, issued))
 
 
 def _moved_tokens(
-    cores: list[str], answers: dict[str, str], masked: dict[str, MaskResult]
+    cores: list[str], answers: dict[str, str], masked: dict[str, MaskResult], issued=None
 ) -> dict[str, dict]:
     """{core: the two lines' token table} for neighbouring lines of one sentence whose
     answers hold each other's tokens. Items are single printed lines, so a language
@@ -1071,12 +1232,14 @@ def _moved_tokens(
         if not one or not two or first in moved:
             continue
         table = {**masked[first].table, **masked[second].table}
-        if not table or (_token_clean(one, masked[first].table)
-                         and _token_clean(two, masked[second].table)):
+        if any(entry.original_text in table for entry in table.values()):
+            continue  # an original that is a key of the join: each line keeps its own table
+        if not table or (_token_clean(one, masked[first].table, issued)
+                         and _token_clean(two, masked[second].table, issued)):
             continue
         joined = f"{one} {two}"
         source = f"{masked[first].masked_text} {masked[second].masked_text}"
-        if (_token_clean(joined, table)
+        if (_token_clean(joined, table, issued)
                 and all(joined.count(token) == source.count(token) for token in table)):
             moved[first] = moved[second] = table
     return moved
@@ -1418,8 +1581,8 @@ def prepare_document_translation(
     item_sources.extend(None for _ in extra_widget_texts)
     if segments:
         with _LIBRARY_LOCK:
-            budgets = fit_budget.item_budgets(
-                source_pdf=source_pdf, segments=segments, item_sources=item_sources,
+            masked_texts, budgets = fit_budget.sent_items(
+                masked_texts, source_pdf=source_pdf, segments=segments, item_sources=item_sources,
                 right_cores=set(right_cores), target_tag=target_lang, floor=SHRINK_FLOOR)
     else:
         budgets = ()
@@ -1855,9 +2018,9 @@ def place_prepared_document(
     masked = dict(prepared.masked)
     tagged_lines = dict(prepared.tagged_lines)
     markup_cores: set[str] = set()
-    supplied_masked = (
-        translate(list(prepared.masked_texts)) if prepared.masked_texts else {}
-    ) or {}
+    supplied_masked = fit_budget.joined_answers(
+        prepared, translate(list(prepared.masked_texts)) if prepared.masked_texts else {}
+    )
 
     translations: dict[str, str] = {}
     masking_incomplete: set[str] = set()
@@ -1873,6 +2036,42 @@ def place_prepared_document(
     paragraphs = list(prepared.paragraphs)
     paragraph_of: dict[str, int] = {}
     active_merges: dict[int, dict] = {}
+    para_text: dict[int, tuple[str, str | None]] = {}
+    # Rule T (E-2, E-3): tokens inside an added meaning are settled on the masked reply,
+    # before the token check and unmask: (foreign tokens removed, spans protected).
+    settled_counts = [0, 0]
+    meaning_forms: dict[str, str | None] = {}
+    # F2 (tcq AC 67): every token this document issued, in any unit. A token-shaped string
+    # outside it is plain text in a reply; a token issued to another unit stays foreign.
+    issued = {token for result in masked.values() for token in result.table}
+    issued.update(token for group in paragraphs for token in group.masked.table)
+
+    # BUILD-REVIEW-27 M-3 (AC 9): the item texts whose reply added a span that holds the
+    # line's own token. `settle` reduces such a span to its tokens, so the later strip never
+    # sees it; its meaning is dropped, and the line is recorded as such (None) after the
+    # forms are recorded below.
+    token_spans_dropped: list[str] = []
+
+    def settle(
+        answer: str | None, table, *, count: bool = True, source: str = "", key: str = ""
+    ) -> str | None:
+        """`count` is False for the tagged copy of an answer already counted plain. `source`
+        and `key` (the masked source and the item text sent) name a line or paragraph whose
+        dropped token-holding span is recorded."""
+        if not answer:
+            return answer
+        text, foreign, protected = added_meaning.settle_tokens(answer, table)
+        if protected and key and any(
+            token in span
+            for span in added_meaning.added_spans(answer, source)
+            for token in table
+        ):
+            token_spans_dropped.append(key)
+        if count:
+            settled_counts[0] += foreign
+            settled_counts[1] += protected
+        return text
+
     for index, group in enumerate(paragraphs):
         for core in group.cores:
             paragraph_of[core] = index
@@ -1882,11 +2081,17 @@ def place_prepared_document(
             # Bold runs that come back broken are dropped, never drawn as tags: the
             # paragraph then reads plain, as it did before it carried markup.
             returned, tagged_answer = _split_bold_answer(returned)
+        returned = settle(
+            returned, group.masked.table, source=group.masked.masked_text, key=group.item_text
+        )
+        tagged_answer = settle(tagged_answer, group.masked.table, count=False)
         trusted = bool(returned) and not (
             find_missing_tokens(returned, group.masked.table)
-            or find_foreign_tokens(returned, group.masked.table)
+            or find_foreign_tokens(returned, group.masked.table, issued)
         )
         if not trusted:
+            if returned and added_meaning.added_spans(returned, " ".join(group.lines)):
+                meaning_forms[group.item_text] = None  # never reached the strip step
             for core in group.cores:
                 translations[core] = core
                 kept_source.add(core)
@@ -1897,6 +2102,7 @@ def place_prepared_document(
         tagged_text = unmask(tagged_answer, group.masked.table) if tagged_answer else None
         if tagged_text is not None and _BOLD_TAG.sub("", tagged_text) != text:
             tagged_text = None  # a tag inside a mask token: that token did not unmask
+        para_text[index] = (text, tagged_text)
         for core, piece in zip(group.cores, _distribute(text, group.lines), strict=True):
             translations[core] = piece
         active_merges[index] = {
@@ -1914,11 +2120,20 @@ def place_prepared_document(
         tagged_answer = None
         if returned and line_tagged:
             returned, tagged_answer = _split_bold_answer(returned)
-        line_answers[core] = (returned, tagged_answer)
+        # Review F-4: settle with this line's OWN table before `_moved_tokens` reads the
+        # answers, so a neighbour's token inside a meaning is foreign (removed), never
+        # counted as moved and then protected here (its figure would print in this line).
+        own = masked[core].table
+        line_answers[core] = (
+            settle(returned, own, source=masked[core].masked_text,
+                   key=line_tagged or masked[core].masked_text),
+            settle(tagged_answer, own, count=False),
+        )
     moved_tokens = _moved_tokens(
         [core for core in cores if len(core_pages.get(core, ())) == 1],
         {core: answer[0] for core, answer in line_answers.items() if answer[0]},
         masked,
+        issued,
     )
     for core in cores:
         if core in paragraph_of:
@@ -1938,9 +2153,12 @@ def place_prepared_document(
             continue
         # GATE Z Z-1 in pipeline.py: reconcile the placeholder set BEFORE unmask
         # runs. unmask is an unconditional str.replace per token, so a token the
-        # model dropped or invented must be caught here, not papered over.
+        # model dropped or invented must be caught here, not papered over. The
+        # answers were settled above, with this line's own table (review F-4).
         table = moved_tokens.get(core, result.table)
-        if core not in moved_tokens and not _token_clean(returned, table):
+        if core not in moved_tokens and not _token_clean(returned, table, issued):
+            if added_meaning.added_spans(returned, core):
+                meaning_forms[tagged_lines.get(core) or result.masked_text] = None
             masking_incomplete.add(core)
             translations[core] = core
             kept_source.add(core)
@@ -1959,20 +2177,29 @@ def place_prepared_document(
     # leaves it out of the mapping entirely and the source tooltip/default stays
     # exactly where it was ("not authored", in run_strip's own words).
     widget_translations: dict[str, str] = {}
+    widget_kinds: dict[str, set[str]] = {}
+    for w_core in w_cores:
+        widget_kinds.setdefault(w_core.text, set()).add(w_core.kind)
     for text in widget_texts:
         if text in identifiers:
             continue
         result = masked.get(text)
         if result is None:
             continue
-        returned = supplied_masked.get(result.masked_text)
+        returned = settle(supplied_masked.get(result.masked_text), result.table)
         if not returned:
             continue
         if find_missing_tokens(returned, result.table) or find_foreign_tokens(
-            returned, result.table
+            returned, result.table, issued
         ):
             continue
-        widget_translations[text] = unmask(returned, result.table)
+        # Added-meaning marks (E-8): a text used only as a tooltip is not drawn, so it keeps
+        # plain parentheses with no room test. A dropdown option or a default is drawn in
+        # its field, so its meaning is dropped.
+        tooltip_only = widget_kinds.get(text) == {"tooltip"}
+        widget_translations[text] = added_meaning.strip(
+            unmask(returned, result.table), (lambda _candidate: True) if tooltip_only else None
+        ).text
     widget_mapping = skill_widgets.build_mapping(w_cores, widget_translations)
 
     # run_strip runs AFTER translate, not before: the mapping above needs the
@@ -2047,6 +2274,20 @@ def place_prepared_document(
         {core for group in paragraphs for core in group.cores}
         | {row["core"] for pair in heading_pairs for row in pair},
     ) if segment_rows else []
+    _record_meaning_forms(
+        meaning_forms, translations=translations, kept_source=kept_source,
+        tagged_lines=tagged_lines, masked=masked, paragraphs=paragraphs, para_text=para_text,
+    )
+    for item_text in token_spans_dropped:
+        meaning_forms[item_text] = None
+    fallback =_strip_added_meanings(
+        translations=translations, kept_source=kept_source, markup_cores=markup_cores,
+        bold_cores=set(markup_cores) | set(pair_of),
+        paragraphs=paragraphs, para_text=para_text, active_merges=active_merges,
+        field_rows=field_rows, page_pdf=page_pdf, right_cores=right_cores, font=font,
+        settled=tuple(settled_counts),
+    )
+    retried = 0
     scale_caps: dict[str, float] = {}
     rebalanced: dict[int, tuple[str, str]] = {}
     pairs_tried: set[int] = set()
@@ -2054,7 +2295,7 @@ def place_prepared_document(
     def rebalance(core: str, fresh: set[int]) -> str | None:
         """"split" when the pair's answer was re-split this round (do not retain);
         "restored" when a re-split pair got its answers back (then retain as usual)."""
-        nonlocal allow_scale
+        nonlocal allow_scale, retried
         index = pair_of.get(core)
         if index is None or index in fresh:
             return "split" if index in fresh else None
@@ -2096,12 +2337,17 @@ def place_prepared_document(
             width = markers[line] + face.text_length(text, fontsize=float(rows[line]["size"]))
             return 1.0 if width <= 0 else min(1.0, rooms[line] / width)
 
-        split = _heading_split(
-            translations[pair[0]], translations[pair[1]], ratio=ratio, floor=floor
-        )
+        # Review F-1: a pair line that kept a meaning is re-split without it, its fallback
+        # popped, so no later drop writes its whole text over a split half and a restore
+        # cannot bring the meaning back. Popped only when the split goes ahead.
+        bare = tuple(fallback.lines.get(target, translations[target]) for target in pair)
+        split = _heading_split(bare[0], bare[1], ratio=ratio, floor=floor)
         if split is None:
             return None
-        rebalanced[index] = (translations[pair[0]], translations[pair[1]])
+        for target in pair:
+            if fallback.lines.pop(target, None) is not None:
+                retried += 1
+        rebalanced[index] = bare
         for target, text in zip(pair, split, strict=True):
             translations[target] = text
             accepted.pop(target, None)
@@ -2119,7 +2365,43 @@ def place_prepared_document(
         for index in sorted(active_merges):
             merge, places = active_merges[index], paragraphs[index].places
             entries.extend(({**merge, **place} for place in places) if places else (merge,))
-        return entries
+        # A kept page sends no segments, so a merge on it would be refused as unmatched.
+        return [entry for entry in entries if entry.get("page") not in kept_pages]
+
+    def drop_meaning(core: str) -> bool:
+        """E-1 / AC 58: a refused line (or reflowed paragraph) that kept its added meaning
+        is placed again without it, once, before any other step of the ladder. Its
+        fallback is popped and never restored, so this is True at most once per kept
+        meaning. A line with no kept meaning is never touched here."""
+        nonlocal retried
+        index = paragraph_of.get(core)
+        if index is not None and index in fallback.groups and index in active_merges:
+            text, tagged = fallback.groups.pop(index)
+            group = paragraphs[index]
+            for target, piece in zip(group.cores, _distribute(text, group.lines), strict=True):
+                translations[target] = piece
+            active_merges[index]["html"] = _merge_html(text, group, tagged)
+            retried += 1
+            return True
+        if (
+            index is not None and index in fallback.groups
+            and not any(target in reverted for target in paragraphs[index].cores)
+        ):
+            # Review F-3: its merge is gone (deleted through `accept`, or unmatched) while
+            # its pieces still carry the meaning: they take the bare text instead, once.
+            text, _tagged = fallback.groups.pop(index)
+            group = paragraphs[index]
+            for target, piece in zip(group.cores, _distribute(text, group.lines), strict=True):
+                translations[target] = piece
+                accepted.pop(target, None)
+            retried += 1
+            return True
+        if core in fallback.lines and core not in reverted:
+            translations[core] = fallback.lines.pop(core)
+            accepted.pop(core, None)
+            retried += 1
+            return True
+        return False
 
     # Fitting ladder step 3: a line refused below the floor is drawn at 87.5% width, then 75%,
     # before it is handed back as its source text. Only when the face set has narrow roles.
@@ -2166,6 +2448,62 @@ def place_prepared_document(
                 changed = True
         return changed
 
+    # Page safety net (ledger `stuck-line-costs-only-itself`, plan 2026-12-02): a page the
+    # engine has no next step for is delivered as printed and every other page is placed.
+    # Pages come only from refusal `page` numbers and `core_pages`; no text is read.
+    from pdft_engine import page_net
+
+    kept_pages: set[int] = set()
+    text_pages = {
+        row["page"] for row in listed or ()
+        if isinstance(row, dict) and isinstance(row.get("page"), int)
+    }
+    run_segments = segments
+    used_widget_mapping = widget_mapping
+    earlier_kinds: dict[str, str | None] = {}  # a core's retention kind before a keep took it
+    budget = 0
+
+    def keep(pages: set[int]) -> bool:
+        """Keep `pages` as printed and ask again; False means today's whole-document copy."""
+        nonlocal stripped, run_segments, used_widget_mapping, scale_groups, budget
+        new = (pages & text_pages) - kept_pages
+        if payload is None or not new or text_pages <= (kept_pages | new):
+            return False
+        if attempt + 1 >= 2 * rounds:  # call cap: at most twice today's budget in all
+            return False
+        total = kept_pages | new
+        try:
+            # Field text on a kept page stays in the source language (P3, P4).
+            fields = page_net.fields_on_pages(page_pdf, total)
+            trimmed = {name: spec for name, spec in widget_mapping.items() if name not in fields}
+            restripped = stripped
+            if trimmed != used_widget_mapping:
+                restripped = workdir / f"stripped-{len(total)}.pdf"
+                strip = run_strip(str(page_pdf), str(restripped), widget_text=trimmed)
+                if strip.leftover_text or not strip.output:
+                    return False
+            filtered = page_net.write_segments(
+                payload, total, workdir / "segments.page-net.json"
+            )
+        except Exception as exc:  # every failure ends in the whole-document copy
+            logging.getLogger("pdft_engine.page_net").warning("page net refused: %s", exc)
+            return False
+        kept_pages.update(new)
+        stripped, used_widget_mapping, run_segments = restripped, trimmed, filtered
+        for core, pages_of_core in core_pages.items():
+            if pages_of_core and set(pages_of_core) <= kept_pages:
+                earlier_kinds.setdefault(core, retention_kinds.get(core))
+                translations[core] = core
+                reverted.add(core)
+                accepted.pop(core, None)
+                retention_kinds[core] = "unsettled_native_page"
+        scale_groups = [
+            kept for group in scale_groups
+            if len(kept := [row for row in group if row.get("page") not in kept_pages]) >= 2
+        ]
+        budget = min(attempt + 1 + rounds, 2 * rounds)
+        return True
+
     # _LIBRARY_LOCK: `run_strip` and the whole `run_retypeset` loop below are
     # EVERY remaining call into the library for this placement -- `translate`
     # (above, at `supplied_masked = translate(...)`) has already returned, so
@@ -2193,200 +2531,316 @@ def place_prepared_document(
         # be bounded by a guessed attempt count. Every round must change something: a
         # refused reflow falls back to its lines, a refused core goes back to its source
         # text, and a core refused AS its source text is drawn from its source glyphs.
-        # Only when a round changes nothing (or a source run's glyphs cannot be
-        # vouched) is the whole document delivered untouched (`a-job-always-delivers`).
+        # When a round changes nothing, a source run's glyphs cannot be vouched, or the
+        # budget runs out, only the pages that round names are kept as printed (page net,
+        # `keep`); the whole document is delivered untouched (`a-job-always-delivers`) only
+        # when every text page is stuck, a keep or the restore fails, or the call cap is hit.
+        # E-1: each kept added meaning can cost one more round (`drop_meaning` pops its
+        # fallback once), so the bound grows by one per kept meaning; 0 with no `(=`.
         rounds = (max_passes(len(cores)) + (2 if paragraphs else 0) + 2 * len(heading_pairs)
-                  + (1 if scale_groups else 0))
-        for attempt in range(rounds):
-            _write_mapping(mapping, translations=translations, lang=lang, font=font,
-                           allow_scale=allow_scale)
-            _write_layout(
-                mapping,
-                merges=merge_entries(),
-                source_glyphs=sorted(source_glyphs),
-                right=right_cores,
-                scale_caps=scale_caps,
-                widths=widths,
-                serif=sorted(core for core in serif_cores if core in translations),
-                black=sorted(core for core in black_cores if core in translations),
-            )
-            passes = attempt + 1
-            scale_path = _unique_scale_report_path(workdir)
-            try:
-                native_result = _run_retypeset_native(
-                    stripped=stripped,
-                    segments=segments,
-                    mapping=mapping,
-                    out=out,
-                    unique_scale_path=scale_path,
-                    cancel=cancel,
-                    original=page_pdf,
-                    resource_root=workdir,
-                )
-            except PlacementFailure as failure:
-                unmatched = failure.refusals.get("merges")
-                if unmatched:
-                    by_lines = {
-                        (place["page"], tuple(merge["lines"])): index
-                        for index, merge in active_merges.items()
-                        for place in paragraphs[index].places or (merge,)
-                    }
-                    hit = {
-                        by_lines.get((item.get("page"), tuple(item.get("lines") or ())))
-                        for item in unmatched
-                        if isinstance(item, dict)
-                    } - {None}
-                    if not hit or set(failure.refusals) - {"merges"}:
-                        raise failure
-                    for index in hit:
-                        del active_merges[index]
-                    continue
-                accept, revert, kinds = _resolve_failure(
-                    failure, floor, set(translations)
-                )
-                if failure.refusals.get("source_glyphs"):
-                    break  # a source run whose glyphs cannot be vouched: no remedy left
-                keys = merge_keys()
-                changed = False
-                for key in sorted((set(accept) | revert) & set(keys)):
-                    del active_merges[keys[key]]
-                    changed = True
-                for core, ratio in accept.items():
-                    if core not in keys and core not in allow_scale:
-                        accepted[core] = ratio
-                        allow_scale = sorted(set(allow_scale) | {core})
-                        changed = True
-                # A rotated run (`neighbour`) that leaves a horizontal run no room
-                # goes back to its source text first; the horizontal run waits for
-                # the next round. Once the rotated run IS its source text, the
-                # horizontal run is drawn from its source glyphs, where it was
-                # printed beside it (cms-1490s-en: a diagonal watermark).
-                pairs = [
-                    (item["core"], item["neighbour"])
-                    for item in failure.refusals.get("rotated_neighbours", ())
-                ]
-                rotated = {neighbour for _core, neighbour in pairs}
-                changing = {
-                    neighbour
-                    for _core, neighbour in pairs
-                    if neighbour not in keys
-                    and neighbour not in reverted
-                    and translations.get(neighbour) != neighbour
-                }
-                rotated_changed = False
-                for neighbour in sorted(changing):
-                    rotated_changed |= retain(neighbour, "rotated_neighbours")
-                deferred = {core for core, neighbour in pairs if neighbour in changing}
-                for core, neighbour in sorted(pairs):
-                    if neighbour not in changing and core not in keys:
-                        changed |= retain(core, "rotated_neighbours", glyphs=True)
-                fresh: set[int] = set()
-                for core in sorted(revert - rotated - set(keys)):
-                    if core in deferred:
-                        continue  # its rotated neighbour changes this round; look again
-                    kind = kinds.get(core, "overflow_below_floor")
-                    step = rebalance(core, fresh) if kind == "overflow_below_floor" else None
-                    if step == "split":
-                        changed = True
-                        continue
-                    changed |= step == "restored"
-                    if kind == "overflow_below_floor" and narrow(core):
-                        changed = True
-                        continue
-                    changed |= retain(core, kind)
-                if not (changed or rotated_changed):
+                  + (1 if scale_groups else 0) + len(fallback.lines) + len(fallback.groups))
+        budget = rounds
+        attempt = -1
+        last_pages: set[int] = set()  # pages the last round acted on (stop site c)
+        # Outlined words (ledger `hidden-text-is-removed-before-reading` (5)): a page whose
+        # visible-looking words are drawn shapes with a hidden search layer is kept as printed
+        # before the first round; with nothing to keep, the first loop check ends in today's
+        # whole-document copy (keep(set()) refuses).
+        from pdft_engine import hidden_text, line_net
+
+        try:
+            outlined = hidden_text.outlined_pages(page_pdf) & text_pages
+        except Exception as exc:  # a scan error must not fail a job that delivered before
+            logging.getLogger("pdft_engine.page_net").warning("outlined scan refused: %s", exc)
+            outlined = set()
+        if outlined and not keep(outlined):
+            budget = 0
+        try:
+            while True:
+                # Budget spent: a page the last round acted on is kept as printed, which
+                # grants a fresh budget; with nothing to keep, today's whole-document copy.
+                if attempt + 1 >= budget and not keep(last_pages):
                     break
-                continue
-            _require_retypeset_output(native_result, scale_path)
-            if native_result.output:
-                # OUR FLOOR IS STRICTER THAN THE LIBRARY'S, so success is not the end of
-                # it. The library refuses below 0.70 and silently draws anything above;
-                # the operator ruled 0.75. Runs in the band between are never refused, so
-                # the refusal path above never sees them -- they arrive here, already
-                # drawn. Caught by `test_nothing_is_ever_drawn_below_the_published_floor`
-                # at 0.7056 on `STATE BAR NUMBER:`.
-                drawn = _scaled_runs(scale_path, native_result)
-                keys = merge_keys()
-                changed = False
-                fresh = set()
-                for key, ratio in sorted(drawn.items()):
-                    if ratio >= floor:
+                attempt += 1
+                _write_mapping(mapping, translations=translations, lang=lang, font=font,
+                               allow_scale=allow_scale)
+                _write_layout(
+                    mapping,
+                    merges=merge_entries(),
+                    source_glyphs=sorted(source_glyphs),
+                    right=right_cores,
+                    scale_caps=scale_caps,
+                    widths=widths,
+                    serif=sorted(core for core in serif_cores if core in translations),
+                    black=sorted(core for core in black_cores if core in translations),
+                )
+                passes = attempt + 1
+                scale_path = _unique_scale_report_path(workdir)
+                try:
+                    native_result = _run_retypeset_native(
+                        stripped=stripped,
+                        segments=run_segments,
+                        mapping=mapping,
+                        out=out,
+                        unique_scale_path=scale_path,
+                        cancel=cancel,
+                        original=page_pdf,
+                        resource_root=workdir,
+                    )
+                except PlacementFailure as failure:
+                    unmatched = failure.refusals.get("merges")
+                    if unmatched:
+                        by_lines = {
+                            (place["page"], tuple(merge["lines"])): index
+                            for index, merge in active_merges.items()
+                            for place in paragraphs[index].places or (merge,)
+                        }
+                        hit = {
+                            by_lines.get((item.get("page"), tuple(item.get("lines") or ())))
+                            for item in unmatched
+                            if isinstance(item, dict)
+                        } - {None}
+                        if not hit or set(failure.refusals) - {"merges"}:
+                            raise failure
+                        for index in hit:
+                            del active_merges[index]
                         continue
-                    if key in keys:
+                    unknown = _unknown_glyph_pages(failure, set(translations))
+                    if unknown:
+                        # a copied-through run no face can draw: no remedy, so only its page
+                        # is kept (stop site d)
+                        logging.getLogger("pdft_engine.page_net").warning(
+                            "glyph miss on text the engine did not send: keeping pages %s",
+                            sorted(unknown),
+                        )
+                        if keep(unknown):
+                            continue
+                        break  # nothing left to keep: the whole-document copy
+                    accept, revert, kinds = _resolve_failure(
+                        failure, floor, set(translations)
+                    )
+                    if failure.refusals.get("source_glyphs"):
+                        # a source run whose glyphs cannot be vouched: no remedy left, so
+                        # only its page is kept as printed (stop site a)
+                        if keep(page_net.refusal_pages(failure, ("source_glyphs",))):
+                            continue
+                        break
+                    last_pages = page_net.refusal_pages(failure)
+                    keys = merge_keys()
+                    changed = False
+                    for key in sorted((set(accept) | revert) & set(keys)):
+                        # E-1: a refused reflow that kept a meaning keeps its merge, without
+                        # the meaning, for one more round. A shrink within the floor
+                        # (`accept`) is a fit: it keeps its meaning and today's handling.
+                        if key in revert and drop_meaning(key):
+                            changed = True
+                            continue
                         del active_merges[keys[key]]
                         changed = True
-                    elif key in translations:
-                        step = rebalance(key, fresh)
+                    for core, ratio in accept.items():
+                        if core not in keys and core not in allow_scale:
+                            accepted[core] = ratio
+                            allow_scale = sorted(set(allow_scale) | {core})
+                            changed = True
+                    # A rotated run (`neighbour`) that leaves a horizontal run no room
+                    # goes back to its source text first; the horizontal run waits for
+                    # the next round. Once the rotated run IS its source text, the
+                    # horizontal run is drawn from its source glyphs, where it was
+                    # printed beside it (cms-1490s-en: a diagonal watermark).
+                    pairs = [
+                        (item["core"], item["neighbour"])
+                        for item in failure.refusals.get("rotated_neighbours", ())
+                    ]
+                    rotated = {neighbour for _core, neighbour in pairs}
+                    changing = {
+                        neighbour
+                        for _core, neighbour in pairs
+                        if neighbour not in keys
+                        and neighbour not in reverted
+                        and translations.get(neighbour) != neighbour
+                    }
+                    rotated_changed = False
+                    for neighbour in sorted(changing):
+                        rotated_changed |= retain(neighbour, "rotated_neighbours")
+                    deferred = {core for core, neighbour in pairs if neighbour in changing}
+                    for core, neighbour in sorted(pairs):
+                        if neighbour not in changing and core not in keys:
+                            changed |= retain(core, "rotated_neighbours", glyphs=True)
+                    fresh: set[int] = set()
+                    for core in sorted(revert - rotated - set(keys)):
+                        if core in deferred:
+                            continue  # its rotated neighbour changes this round; look again
+                        if drop_meaning(core):  # E-1: before rebalance, narrow and retain
+                            changed = True
+                            continue
+                        kind = kinds.get(core, "overflow_below_floor")
+                        step = rebalance(core, fresh) if kind == "overflow_below_floor" else None
                         if step == "split":
                             changed = True
                             continue
                         changed |= step == "restored"
-                        if narrow(key):
+                        if kind == "overflow_below_floor" and narrow(core):
                             changed = True
                             continue
-                        changed |= retain(key, "scaled_below_floor")
-                if changed:
+                        changed |= retain(core, kind)
+                    if not (changed or rotated_changed):
+                        # nothing changed: every page this round names is stuck (stop site b)
+                        if keep(last_pages):
+                            continue
+                        break
                     continue
-                # One shrink factor per paragraph: once, every placed line of a group
-                # drawn at uneven scales is drawn again at its group's smallest. The
-                # caps only lower a start size the line already fitted below, so the
-                # next round refuses nothing new.
-                if scale_groups and not scale_caps and attempt + 1 < rounds:
-                    placed_now = {
-                        core for core in translations
-                        if core not in reverted and core not in kept_source
-                    }
-                    scale_caps = _uneven_caps(scale_groups, drawn, placed_now)
-                    if scale_caps:
+                _require_retypeset_output(native_result, scale_path)
+                last_pages = set()
+                if native_result.output:
+                    # OUR FLOOR IS STRICTER THAN THE LIBRARY'S, so success is not the end of
+                    # it. The library refuses below 0.70 and silently draws anything above;
+                    # the operator ruled 0.75. Runs in the band between are never refused, so
+                    # the refusal path above never sees them -- they arrive here, already
+                    # drawn. Caught by `test_nothing_is_ever_drawn_below_the_published_floor`
+                    # at 0.7056 on `STATE BAR NUMBER:`.
+                    drawn = _scaled_runs(scale_path, native_result)
+                    keys = merge_keys()
+                    changed = False
+                    fresh = set()
+                    for key, ratio in sorted(drawn.items()):
+                        if ratio >= floor:
+                            continue
+                        last_pages |= set(core_pages.get(key, ()))
+                        if drop_meaning(key):  # E-1: a merge key or a line, before the ladder
+                            changed = True
+                        elif key in keys:
+                            del active_merges[keys[key]]
+                            changed = True
+                        elif key in translations:
+                            step = rebalance(key, fresh)
+                            if step == "split":
+                                changed = True
+                                continue
+                            changed |= step == "restored"
+                            if narrow(key):
+                                changed = True
+                                continue
+                            changed |= retain(key, "scaled_below_floor")
+                    if changed:
                         continue
-                # Letters under a form field (placement plan F1, ruled 2026-10-22): the
-                # library never sees a field inside a line, so its drawing is checked
-                # here. A line that covers a field goes back to its source text like any
-                # line that will not fit, then to its source glyphs, and the order is a
-                # refund, never a broken delivery. A reflowed paragraph first falls back
-                # to its lines.
-                covering, unnamed = field_overlap.covering_cores(
-                    page_pdf, Path(native_result.output), field_rows
-                )
-                for core in sorted(covering):
-                    index = paragraph_of.get(core)
-                    if index is not None and index in active_merges:
-                        del active_merges[index]
-                        changed = True
-                    elif core in translations:
-                        changed |= retain(core, "covered_field")
-                if changed:
-                    continue
-                if covering or unnamed:
-                    raise PlacementFailure(
-                        reason="drawn text covers a form field",
-                        refusals={},
-                        details={"cores": sorted(covering), "unnamed_letters": unnamed},
+                    # One shrink factor per paragraph: once, every placed line of a group
+                    # drawn at uneven scales is drawn again at its group's smallest. The
+                    # caps only lower a start size the line already fitted below, so the
+                    # next round refuses nothing new.
+                    if scale_groups and not scale_caps and attempt + 1 < budget:
+                        placed_now = {
+                            core for core in translations
+                            if core not in reverted and core not in kept_source
+                        }
+                        scale_caps = _uneven_caps(scale_groups, drawn, placed_now)
+                        if scale_caps:
+                            last_pages |= {
+                                row["page"] for group in scale_groups for row in group
+                                if str(row.get("id")) in scale_caps
+                            }
+                            continue
+                    # Letters under a form field (placement plan F1, ruled 2026-10-22): the
+                    # library never sees a field inside a line, so its drawing is checked
+                    # here. A line that covers a field goes back to its source text like any
+                    # line that will not fit, then to its source glyphs, and the order is a
+                    # refund, never a broken delivery. A reflowed paragraph first falls back
+                    # to its lines.
+                    cover = field_overlap.covering(
+                        page_pdf, Path(native_result.output), field_rows
                     )
-                # What remains is drawn at or above the floor. These are not failures:
-                # the text is complete and on the page. They are what the reader is owed
-                # a separate word for (`degraded-outcomes-are-named-separately`).
-                for key, ratio in drawn.items():
-                    if key in keys:
-                        for core in paragraphs[keys[key]].cores:
-                            accepted[core] = ratio
-                    elif ratio >= floor:
-                        accepted[key] = ratio
-                job_warnings.extend(_safe_result_warnings(native_result))
-                settled = True
-                break
+                    covering, unnamed = cover.cores, cover.unnamed
+                    field_pages = set(cover.unnamed_pages)
+                    for core in sorted(covering):
+                        last_pages |= set(core_pages.get(core, ()))
+                        field_pages |= set(core_pages.get(core, ()))
+                        index = paragraph_of.get(core)
+                        if drop_meaning(core):  # E-1: a shorter line may clear the field
+                            changed = True
+                        elif index is not None and index in active_merges:
+                            del active_merges[index]
+                            changed = True
+                        elif core in translations:
+                            changed |= retain(core, "covered_field")
+                    if changed:
+                        continue
+                    if covering or unnamed:
+                        # ruling hidden-text-is-removed-before-reading (3): a covered field no
+                        # line can be named for, or a blame that changed nothing, keeps its page
+                        logging.getLogger("pdft_engine.page_net").warning(
+                            "covered field: keeping pages %s (named cores %d, unnamed letters %d)",
+                            sorted(field_pages), len(covering), unnamed,
+                        )
+                        if keep(field_pages):
+                            continue
+                        break  # nothing left to keep: the whole-document copy, never a failed job
+                    # Fail-safe E2 (plan 2026-12-04 section 2.3): a kept line overdrawn by a
+                    # neighbour, or shown with no ink where the source has a letter, keeps its
+                    # page; one more round puts that page's field text back (`keep`).
+                    overdrawn = line_net.overdrawn_pages(
+                        page_pdf, Path(native_result.output), field_rows,
+                        source_glyphs, translations, kept_pages,
+                    )
+                    if overdrawn:
+                        logging.getLogger("pdft_engine.page_net").warning(
+                            "kept line overdrawn or unpainted: keeping pages %s",
+                            sorted(overdrawn),
+                        )
+                        if keep(overdrawn):
+                            continue
+                        break  # nothing left to keep: the whole-document copy, never a failed job
+                    undrawn = _undrawn_pages(native_result) - kept_pages
+                    if undrawn:
+                        logging.getLogger("pdft_engine.page_net").warning(
+                            "piece the library could not draw: keeping pages %s", sorted(undrawn))
+                        if keep(undrawn):
+                            continue
+                        break  # nothing left to keep: the whole-document copy, never a failed job
+                    # What remains is drawn at or above the floor. These are not failures:
+                    # the text is complete and on the page. They are what the reader is owed
+                    # a separate word for (`degraded-outcomes-are-named-separately`).
+                    for key, ratio in drawn.items():
+                        if key in keys:
+                            for core in paragraphs[keys[key]].cores:
+                                accepted[core] = ratio
+                        elif ratio >= floor:
+                            accepted[key] = ratio
+                    job_warnings.extend(_safe_result_warnings(native_result))
+                    settled = True
+                    break
+        except Exception as exc:
+            # A keep lets later rounds reach raises the old whole-document stop never
+            # reached: with a page kept, those end as the whole-document copy too (a job
+            # always delivers). Cancellation, and any run with nothing kept, still raise.
+            cancelled = "Cancel" in type(exc).__name__ or (
+                isinstance(exc, PlacementFailure) and exc.reason == "retypeset cancelled"
+            )
+            if not kept_pages or cancelled:
+                raise
+            logging.getLogger("pdft_engine.page_net").warning("round failed after keep: %s", exc)
+            settled = False
 
+        if settled and kept_pages:
+            # Put each kept page's print back from the source; any failure (an error, boxes
+            # that differ, a read-back difference) ends in the whole-document copy below.
+            try:
+                page_net.restore_pages(out, page_pdf, kept_pages)
+                page_net.check_restored(out, page_pdf, kept_pages)
+            except Exception as exc:
+                logging.getLogger("pdft_engine.page_net").warning("restore refused: %s", exc)
+                settled = False
+
+    if len(fallback) or retried:
+        added_meaning.log_retried(retried)
     if not settled:
         # The source document, untouched and complete, rather than a blank or a
         # failure: only when a source run's glyphs cannot be vouched or a round
         # changed nothing. `translations` is reset too: reporting a translation that was never
         # drawn would make every outcome below a lie, which is how this branch read
         # until `test_a_string_that_cannot_fit_is_left_in_its_source_language` caught it.
-        shutil.copy2(page_pdf, out)
-        translations = {core: core for core in cores}
-        accepted, reverted = {}, set(cores)
-        for core in cores:
-            retention_kinds.setdefault(core, "unsettled_native_document")
+        kept_pages.clear()
+        translations, accepted, reverted = _whole_document_copy(
+            page_pdf, out, cores, retention_kinds, earlier_kinds
+        )
 
     outcomes = [
         CoreOutcome(
@@ -2417,4 +2871,61 @@ def place_prepared_document(
         reverted=frozenset(reverted),
         retention_kinds=retention_kinds,
         core_pages={core: frozenset(pages) for core, pages in core_pages.items()},
+        kept_pages=frozenset(kept_pages),
+        meaning_forms=meaning_forms,
     )
+
+
+def _whole_document_copy(page_pdf, out, cores, retention_kinds, earlier_kinds=()):
+    """The source document, untouched, as `out`; every core reported left in its source.
+    Returns (translations, accepted, reverted). A core a kept page had marked as
+    `unsettled_native_page` gets back the kind it had before (`earlier_kinds`, None for
+    none), so the reason a line was left does not change."""
+    shutil.copy2(page_pdf, out)
+    for core, kind in dict(earlier_kinds).items():
+        if kind is None:
+            retention_kinds.pop(core, None)
+        else:
+            retention_kinds[core] = kind
+    for core in cores:
+        retention_kinds.setdefault(core, "unsettled_native_document")
+    return {core: core for core in cores}, {}, set(cores)
+
+
+def _unknown_glyph_pages(failure: PlacementFailure, known_cores: set[str]) -> set[int]:
+    """Pages of `glyph_misses` items on text the engine never sent (a copied-through run no
+    face can draw). No engine step can change such a run, so only its page is kept (ledger
+    `permanent-fix-release-go` (2), `a-job-always-delivers`). Returns nothing, so the round
+    raises as before, when the failure holds a kind outside the remediable set or any
+    glyph_misses item that is not a dict, lacks a string core, or lacks a 0-based int page."""
+    if set(failure.refusals) - _REMEDIABLE_REFUSALS:
+        return set()
+    pages: set[int] = set()
+    for item in failure.refusals.get("glyph_misses", ()):
+        if not isinstance(item, dict):
+            return set()
+        core, page = item.get("core"), item.get("page")
+        if core in known_cores:
+            continue
+        if (not isinstance(core, str) or not isinstance(page, int)
+                or isinstance(page, bool) or page < 0):
+            return set()
+        pages.add(page)
+    return pages
+
+
+def _undrawn_pages(result: RetypesetResult) -> set[int]:
+    """0-based pages the library named for a piece it could not draw (warning
+    `unmapped_text_not_drawn`): that piece is not on the delivered page, so the page is kept
+    as printed (ledger `tick-boxes-redrawn-by-the-fonts-own-name` (3)). A row of that kind
+    without a 0-based int page raises: a page is named, never guessed."""
+    pages: set[int] = set()
+    for row in result.warnings:
+        if isinstance(row, dict) and row.get("kind") == "unmapped_text_not_drawn":
+            page = row.get("page")
+            if not isinstance(page, int) or isinstance(page, bool) or page < 0:
+                raise PlacementFailure(
+                    reason="undrawn piece without a page", refusals={}, details={}
+                )
+            pages.add(page)
+    return pages

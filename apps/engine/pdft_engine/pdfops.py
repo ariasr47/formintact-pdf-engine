@@ -35,21 +35,31 @@ SCAN_IMAGE_COVER = 0.2  # share of the page that images must cover for a page to
 PHOTO_COVER = 0.5  # share images must cover for a text page to read as mostly a photo
 PHOTO_WORDS_MAX_LETTERS = 200  # from this many visible letters on, it is a text page with a picture
 PHOTO_WORDS_CUT = 120  # the pages step quotes about this many characters
+# Measured 2026-12-05 on 464 archived PDFs / 2,207 pages: only ihs-newchart page 5 (0.951) passes;
+# no other page reaches 0.3 (unreadable-page/results/detector.json).
+# A font with at least this share of its letters unnamed reads as unreadable.
+UNREADABLE_FONT_SHARE = 0.5
 
 
 class PageKind(NamedTuple):
     """How the upload probe sorts one page (Rodrigo's ruling A, 2026-11-02: picture first).
 
-    has_text: any visible letter, so it is translated (Rodrigo, 2026-11-03: a page with any
-    text at all can be translated). scanned: a picture covers the page and no letter is
-    visible, so it gets the scanned-page notice. Neither: blank or lines only, kept as is.
+    has_text: any visible letter a program can name, so it is translated (Rodrigo, 2026-11-03:
+    a page with any text at all can be translated; narrowed 2026-12-05). A page whose every
+    visible font names none of its letters is `unreadable` (ruling
+    `unreadable-page-sorted-like-a-scan` (2)) and gets the scan notice. scanned: a picture
+    covers the page and no letter is visible, so it gets the scanned-page notice. Neither:
+    blank or lines only, kept as is.
     photo_words: on a text page that is mostly a photo, the typed words a reader sees, which
     the pages step quotes as the only words translated there.
+    unreadable: visible letters, but every font that draws them names at most half; it is
+    never priced and never reaches the library.
     """
 
     has_text: bool
     scanned: bool
     photo_words: str | None = None
+    unreadable: bool = False
 
 
 def _visible_chars(page, stop_at: int) -> int:
@@ -114,12 +124,52 @@ def _photo_words(page) -> str | None:
     return words or None
 
 
-def _page_kind(page, *, words: bool = False) -> PageKind:
+def _unnamed(char: str) -> bool:
+    return char == "�" or ord(char) < 0x20
+
+
+def _page_unreadable(page) -> bool:
+    # Per font that draws visible letters: the share of its letters the text reader cannot
+    # name (U+FFFD or a control code). The most readable font decides. Only Unicode names and
+    # control codes are read: no word list, alphabet, script or direction.
+    visible: dict[str, int] = {}
+    for span in page.get_texttrace():
+        if span["type"] == INVISIBLE_TEXT_TYPE or span["opacity"] <= 0:
+            continue
+        count = sum(1 for char in span["chars"] if not chr(char[0]).isspace())
+        if count:
+            visible[span["font"]] = visible.get(span["font"], 0) + count
+    if not visible:
+        return False
+    # Fields and annotations survive the blanked view (only /Contents is emptied), so they would
+    # still be translated unpriced: such a page stays a text page.
+    if page.first_widget is not None or page.first_annot is not None:
+        return False
+    reader: dict[str, list[int]] = {}
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                for char in span["chars"]:
+                    c = char["c"]
+                    if c.isspace():
+                        continue
+                    seen = reader.setdefault(span["font"], [0, 0])
+                    seen[0] += 1
+                    seen[1] += _unnamed(c)
+    shares = []
+    for font in visible:
+        total, bad = reader.get(font, (0, 0))
+        shares.append(bad / total if total else 1.0)
+    return min(shares) >= UNREADABLE_FONT_SHARE
+
+
+def _page_kind(page, *, words: bool = False, unreadable: bool = False) -> PageKind:
     # A scan with a typed line on it, such as a court filing stamp, is a text page: the
     # stamp is translated and the picture stays as it is.
     if _visible_chars(page, 1) > 0:
         return PageKind(has_text=True, scanned=False,
-                        photo_words=_photo_words(page) if words else None)
+                        photo_words=None if unreadable else (_photo_words(page) if words else None),
+                        unreadable=unreadable)
     return PageKind(has_text=False, scanned=_image_cover(page) >= SCAN_IMAGE_COVER)
 
 
@@ -127,7 +177,9 @@ def _has_text(page) -> bool:
     return _page_kind(page).has_text
 
 
-def probe_pages(path: Path, max_pages: int, *, words: bool = True) -> list[PageKind]:
+def probe_pages(
+    path: Path, max_pages: int, *, words: bool = True, sort_unreadable: bool = True
+) -> list[PageKind]:
     import pymupdf
 
     try:
@@ -144,11 +196,70 @@ def probe_pages(path: Path, max_pages: int, *, words: bool = True) -> list[PageK
             raise PdfValidationError("zero_pages", value=0)
         if count > max_pages:
             raise PdfValidationError("too_many_pages", value=count, limit=max_pages)
-        return [_page_kind(page, words=words) for page in document]
+        found = unreadable_pages(path) if sort_unreadable else frozenset()
+        return [
+            _page_kind(page, words=words, unreadable=(index + 1) in found)
+            for index, page in enumerate(document)
+        ]
 
 
 def probe(path: Path, max_pages: int) -> list[bool]:
-    return [kind.has_text for kind in probe_pages(path, max_pages, words=False)]
+    return [
+        kind.has_text
+        for kind in probe_pages(path, max_pages, words=False, sort_unreadable=False)
+    ]
+
+
+def unreadable_pages(path: Path, *, strict: bool = False) -> frozenset[int]:
+    """1-based pages whose every visible font names at most half its letters, read after
+    `glyph_recovery.decoded_copy`. Probe (display only) fails open to today's behaviour (no
+    page unreadable); count and prepare pass `strict=True` so a failure there cannot price a
+    page that is later blanked, or spend AI money before a refund. Probe, count and prepare
+    all call this on the same original bytes, so they agree."""
+    import logging
+    import tempfile
+
+    import pymupdf
+
+    from pdft_engine import glyph_recovery
+
+    try:
+        # Inside the job's own folder, never the default temp dir (GC-6.5).
+        with tempfile.TemporaryDirectory(prefix="unreadable-", dir=Path(path).parent) as tmp:
+            readable, _report = glyph_recovery.decoded_copy(path, Path(tmp))
+            with pymupdf.open(readable) as document:
+                return frozenset(
+                    index + 1 for index, page in enumerate(document) if _page_unreadable(page)
+                )
+    except Exception:
+        if strict:
+            raise
+        logging.getLogger("pdft_engine.unreadable").warning(
+            "unreadable-page test failed; no page sorted unreadable", exc_info=True
+        )
+        return frozenset()
+
+
+def write_readable_view(source: Path, blank: set[int], out: Path) -> None:
+    """Copy of `source` where each 0-based page in `blank` draws nothing. Annotations,
+    resources and the page tree are untouched, so field names do not change."""
+    import pikepdf
+
+    with pikepdf.open(str(source)) as pdf:
+        for index in sorted(blank):
+            pdf.pages[index].obj["/Contents"] = pdf.make_stream(b"")
+        pdf.save(str(out))
+
+
+def restore_printed_pages(out: Path, source: Path, pages: set[int] | frozenset[int]) -> None:
+    """Put each 0-based page's print back from `source` into the placed `out`, with the page
+    net's own restore and read-back (raises PageNetError on any difference)."""
+    from pdft_engine import page_net
+
+    if not pages:
+        return
+    page_net.restore_pages(out, source, pages)
+    page_net.check_restored(out, source, pages)
 
 
 def page_size(pdf_path: Path, page_number: int) -> tuple[float, float]:
@@ -222,16 +333,39 @@ def _drop_hidden_text(page) -> None:
     # form fields.
     import pymupdf
 
-    if _visible_chars(page, 1) or not page.get_text().strip():
+    if _visible_chars(page, 1) or not _drawn_letter_boxes(page):
         return
-    page.add_redact_annot(page.rect)
+    # OCR text can lie outside the page a reader sees (a turned or cropped scan carries the
+    # text of the whole sheet), so the erased area is the page plus every letter's box.
+    # Found 2026-12-09 on five public files that failed here with the page rectangle alone.
+    area = pymupdf.Rect(page.rect)
+    for box in _drawn_letter_boxes(page):
+        area.include_point(box.tl)
+        area.include_point(box.br)
+    page.add_redact_annot(area + (-2, -2, 2, 2))
     page.apply_redactions(
         images=pymupdf.PDF_REDACT_IMAGE_NONE,
         graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
         text=pymupdf.PDF_REDACT_TEXT_REMOVE,
     )
-    if page.get_text().strip():
+    if _drawn_letter_boxes(page):
         raise ValueError("hidden text left on a page copied through")
+
+
+def _drawn_letter_boxes(page) -> list:
+    # The box of every span that draws a letter, hidden letters included. Spans, not
+    # get_text(): MuPDF adds a tagged picture's description (/ActualText) to the plain text,
+    # and nothing draws those words, so nothing can be printed over them. The library reads
+    # leftover text the same way (pdf_translate.strip_text.leftover_page_text).
+    import pymupdf
+
+    boxes = []
+    for block in page.get_text("dict", flags=0)["blocks"]:
+        for line in block.get("lines", ()):
+            for span in line["spans"]:
+                if span["text"].strip():
+                    boxes.append(pymupdf.Rect(span["bbox"]))
+    return boxes
 
 
 def write_page_subset_pdf(
@@ -265,6 +399,10 @@ def write_page_subset_pdf(
         if excluded:
             document.delete_pages(excluded)
         out_path.write_bytes(document.tobytes(no_new_id=True))
+    if drop_hidden_text:
+        from pdft_engine import hidden_text
+
+        hidden_text.remove_hidden_text(out_path)
 
 
 def write_single_page_pdf(
@@ -331,3 +469,6 @@ write_page_subset_pdf = _on_native_thread(write_page_subset_pdf)
 write_single_page_pdf = _on_native_thread(write_single_page_pdf)
 assemble_result_pdf = _on_native_thread(assemble_result_pdf)
 page_count = _on_native_thread(page_count)
+unreadable_pages = _on_native_thread(unreadable_pages)
+write_readable_view = _on_native_thread(write_readable_view)
+restore_printed_pages = _on_native_thread(restore_printed_pages)

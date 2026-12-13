@@ -852,6 +852,11 @@
           "title": "Digest",
           "type": "string"
         },
+        "help_text_chars": {
+          "minimum": 0,
+          "title": "Help Text Chars",
+          "type": "integer"
+        },
         "pages": {
           "items": {
             "minimum": 1,
@@ -891,7 +896,8 @@
         "route",
         "target_lang",
         "pages",
-        "requests"
+        "requests",
+        "help_text_chars"
       ],
       "title": "PrepareResponse",
       "type": "object"
@@ -968,6 +974,11 @@
         "scanned": {
           "default": false,
           "title": "Scanned",
+          "type": "boolean"
+        },
+        "unreadable": {
+          "default": false,
+          "title": "Unreadable",
           "type": "boolean"
         }
       },
@@ -1647,6 +1658,22 @@
         "id": {
           "title": "Id",
           "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "enum": [
+                "kept_as_original",
+                "figures_mismatch"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
         },
         "translation": {
           "title": "Translation",

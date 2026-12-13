@@ -94,6 +94,7 @@ import logging
 import os
 import re
 import sys
+import unicodedata
 
 import pymupdf
 
@@ -102,7 +103,8 @@ from ._pixels import VISIBLE_INK, dark_pixels
 from .results import ExtractResult
 from .strip_text import (
     GEOMETRY_SPACE, invisible_text_pages, page_textdict_without_annots,
-    page_rawdict_without_annots, widget_text_is_authored, widget_text_scaffold)
+    page_rawdict_without_annots, page_glyph_spans_without_annots,
+    widget_text_is_authored, widget_text_scaffold)
 
 MARKER = re.compile(
     r'^\s*(\(?[a-z]\.|\([a-z0-9]{1,3}\)|\d{1,2}\.)\s+'
@@ -195,6 +197,111 @@ def raw_char_lines(page):
     return lines
 
 
+# The same character at the same place in two readings of one span, to this many points.
+ALIGN_TOLERANCE = 0.02
+
+
+def span_key(span):
+    """A span's identity in either reading of a page: origin, font, size."""
+    return (round(span['origin'][0], 2), round(span['origin'][1], 2),
+            span['font'], round(span['size'], 2))
+
+
+def pair_glyph(key, width, first_counts, glyph_by_key):
+    """The glyph reading of one span, or None when the pairing is in doubt.
+    A span pairs only when its key occurs exactly once in each reading and the partner
+    holds no U+FFFD. A span with no partner and zero width (a declared-text-only span:
+    no glyph under it) pairs with ''. Anything else is doubt."""
+    partners = glyph_by_key.get(key, [])
+    if first_counts.get(key, 0) == 1 and len(partners) == 1:
+        return None if UNMAPPED in partners[0] else partners[0]
+    if not partners and width < 0.01:
+        return ''
+    return None
+
+
+def slice_members(members, start, end):
+    """The member records of g['text'][start:end], offsets relative to start.
+    A member wholly inside is kept as it is; one the cut goes through is kept only when it
+    is aligned (its glyph reading holds the same characters at the same origins), with the
+    matching slice of its glyph; otherwise that part is doubt (glyph None)."""
+    out = []
+    for lo, hi, glyph, aligned in members:
+        if hi <= start or lo >= end:
+            continue
+        if lo >= start and hi <= end:
+            out.append((lo - start, hi - start, glyph, aligned))
+            continue
+        top = min(hi, end)
+        cut = glyph[max(start - lo, 0):top - lo] if aligned and glyph is not None else None
+        out.append((max(lo, start) - start, top - start, cut, aligned and cut is not None))
+    return out
+
+
+def glyph_text_of(members, text):
+    """The run as its font names its glyphs, or None when any part is in doubt or the member
+    records do not cover ``text`` end to end."""
+    at, parts = 0, []
+    for lo, hi, glyph, _ in members:
+        if lo != at or glyph is None:
+            return None
+        parts.append(glyph)
+        at = hi
+    return ''.join(parts) if at == len(text) else None
+
+
+class GlyphReading:
+    """One page read twice: as declared (ActualText honoured) and as the fonts name the
+    glyphs. Hands out the member record of each declared span."""
+
+    def __init__(self, page, spans):
+        self.page = page
+        self.counts = {}
+        for s in spans:
+            key = span_key(s)
+            self.counts[key] = self.counts.get(key, 0) + 1
+        self.by_key, self.chars = {}, {}
+        for origin, font, size, text, width, chars in page_glyph_spans_without_annots(page):
+            key = (round(origin[0], 2), round(origin[1], 2), font, round(size, 2))
+            self.by_key.setdefault(key, []).append((text, width))
+            self.chars.setdefault(key, []).append(chars)
+        self.by_key_text = {k: [t for t, _ in v] for k, v in self.by_key.items()}
+        self._declared = None
+
+    def _declared_chars(self):
+        if self._declared is None:
+            self._declared = {}
+            for block in page_rawdict_without_annots(self.page)['blocks']:
+                if block['type'] != 0:
+                    continue
+                for line in block['lines']:
+                    for s in line['spans']:
+                        self._declared.setdefault(span_key(s), []).append(
+                            (''.join(c['c'] for c in s['chars']),
+                             tuple((c['c'], c['origin'][0], c['origin'][1]) for c in s['chars'])))
+        return self._declared
+
+    def aligned(self, span, key):
+        """True when the declared span and its partner hold the same number of characters
+        at the same origins (within ALIGN_TOLERANCE)."""
+        declared = self._declared_chars().get(key, [])
+        partners = self.chars.get(key, [])
+        if len(declared) != 1 or len(partners) != 1 or declared[0][0] != span['text']:
+            return False
+        mine, theirs = declared[0][1], partners[0]
+        return len(mine) == len(theirs) and all(
+            abs(a[1] - b[1]) <= ALIGN_TOLERANCE and abs(a[2] - b[2]) <= ALIGN_TOLERANCE
+            for a, b in zip(mine, theirs))
+
+    def member(self, span, lo):
+        """(lo, hi, glyph, aligned) for a declared span that starts at offset lo."""
+        key = span_key(span)
+        text = span['text']
+        glyph = pair_glyph(key, span['bbox'][2] - span['bbox'][0], self.counts, self.by_key_text)
+        aligned = glyph is not None and (glyph == text or self.aligned(span, key))
+        return (lo, lo + len(text), glyph, aligned)
+
+
 def start_at_first_letter(group, lines, fields):
     """Move a horizontal group that begins with spaces under a form field to
     its first drawn glyph: origin, left edge, text and weight offsets. A radio
@@ -203,7 +310,10 @@ def start_at_first_letter(group, lines, fields):
     Only spaces under a field move a line: typewriter forms indent every line
     with spaces from the margin, and their paragraph grouping relies on those
     shared origins (HUD-90105-A). False when nothing moved, no field lies under
-    the spaces, or the characters cannot be matched.
+    the spaces, or the characters cannot be matched. A form can print two
+    characters at the same spot (two spaces of different sizes, NY DMV MV-82,
+    89.0.23), so a candidate whose following characters do not match the text is
+    skipped and the next printed character at the origin is tried.
     """
     text = group['text']
     lead = len(text) - len(text.lstrip())
@@ -217,7 +327,7 @@ def start_at_first_letter(group, lines, fields):
                 continue
             seq = ''.join(c['c'] for c in chars[j:j + lead + 1])
             if seq != text[:lead + 1]:
-                return False
+                continue
             first = chars[j + lead]
             y0, y1 = group['bbox'][1], group['bbox'][3]
             if not any(f[0] < first['bbox'][0] and f[2] > ox and f[1] < y1 and f[3] > y0
@@ -228,6 +338,8 @@ def start_at_first_letter(group, lines, fields):
             group['text'] = text[lead:]
             group['weights'] = [(max(lo - lead, 0), hi - lead, bold)
                                 for lo, hi, bold in group['weights'] if hi > lead]
+            if 'members' in group:
+                group['members'] = slice_members(group['members'], lead, len(text))
             return True
     return False
 
@@ -249,7 +361,11 @@ def _group_chars(group, lines):
                 continue
             run = chars[j:j + len(text)]
             if ''.join(c['c'] for c in run) != text:
-                return None
+                # Another line's character printed within a point of this origin (a
+                # rule drawn as the letter "I" beside the first word, FL HSMV 82040)
+                # is not this line: keep looking (89.0.22; it used to end the search,
+                # and the line was then read as having no characters at all).
+                continue
             return run
     return None
 
@@ -315,6 +431,8 @@ def split_at_field_leaders(group, lines, fields):
                          last['bbox'][2] if nxt is not None else group['bbox'][2], group['bbox'][3]]
         piece['weights'] = [(max(lo - start, 0), min(hi, end) - start, bold)
                             for lo, hi, bold in group['weights'] if hi > start and lo < end]
+        if 'members' in group:
+            piece['members'] = slice_members(group['members'], start, end)
         pieces.append(piece)
         start = nxt if nxt is not None else len(text)
     return pieces
@@ -326,14 +444,34 @@ def split_at_field_leaders(group, lines, fields):
 FIELD_MARK = '￼'
 
 
-def field_inside(group, lines, fields):
-    """(field x0, field x1, the text with the gap replaced by FIELD_MARK) when a form
-    field sits over only spaces or underscores inside a horizontal line with words on
-    both sides (IES certificate, 2026-10-24: "by completing ____ online sessions"),
-    else None. The band is the baseline's, not the bbox: some fonts report a line
-    box several times their size.
+def fields_inside(group, lines, fields, core_start=0, core_end=None):
+    """(gaps, the text with every fixed point replaced by one FIELD_MARK, leaders,
+    glyphs) when form fields sit over only blanks (spaces or underscores) or printed
+    marks (characters none of which is a letter or digit, 89.0.22) inside a horizontal
+    line, else None. gaps is one [x0, x1] per fixed point, left to right: the piece
+    before it ends by x0 - 1.5, the piece after starts at x1 + 1.5. leaders is one
+    [x0, x1] per blank (the underscores dropped with it) or None. glyphs is None for a
+    blank or [the characters printed under the field, x of the first] for a printed
+    mark; the mark's characters stay where they were printed and are not translated.
+    A field over a letter or digit is no fixed point. One blank needs words after it
+    (IES certificate, 2026-10-24: "by completing ____ online sessions"); the piece
+    before it may be empty, at the start of the line or right after a list marker
+    (89.0.23). A blank with words only before it is no fixed point. Two or more
+    need a letter somewhere in the words left, and a piece at either end of the line
+    may be empty (89.0.22). A blank that opens the line ends where the next word
+    starts, as a printed mark does, so the words keep their printed x (89.0.23). Two
+    fields over one run of blanks with no word between
+    them are one blank whose gap spans both; a second field over characters a blank
+    already holds is dropped. The dropped run is the characters under the field plus
+    the spaces and underscores beside them that the text loses. The band is the
+    baseline's, not the bbox: some fonts report a line box several times their size.
+    core_start / core_end are the offsets in group['text'] where the line's core begins
+    and ends (a list marker before it and a trailing leader after it are not the core):
+    a field over the characters outside them is no fixed point (89.0.22).
     """
     text = group['text']
+    if core_end is None:
+        core_end = len(text)
     if group.get('drawing') or group.get('dir', [1.0, 0.0])[:2] != [1.0, 0.0] or not text.strip():
         return None
     chars = _group_chars(group, lines)
@@ -341,18 +479,106 @@ def field_inside(group, lines, fields):
         return None
     size, base = group['size'], group['origin'][1]
     y0, y1 = base - size, base + 0.25 * size
+    mid = [(c['bbox'][0] + c['bbox'][2]) / 2 for c in chars]
+    blanks, taken = [], set()
     for f in fields:
-        if min(f[3], y1) - max(f[1], y0) < 0.4 * (y1 - y0):
+        # On the line: the field covers 0.4 of the band, or 0.4 of its own height lies
+        # in it (a tick-box field 4.5 pt tall on a 10 pt line covers 0.37 of the band
+        # and its printed box stayed in the words, MDHS GF-900 "Cell [box]Yes [box]No").
+        if min(f[3], y1) - max(f[1], y0) < 0.4 * min(y1 - y0, f[3] - f[1]):
             continue
-        mid = [(c['bbox'][0] + c['bbox'][2]) / 2 for c in chars]
-        under = [i for i, m in enumerate(mid) if f[0] <= m <= f[2]]
-        if not under or any(chars[i]['c'].strip() and chars[i]['c'] != '_' for i in under):
+        under = [i for i, m in enumerate(mid) if f[0] <= m <= f[2] and core_start <= i < core_end]
+        if not under:
             continue
-        before, after = text[:under[0]].rstrip('_ '), text[under[-1] + 1:].lstrip('_ ')
-        if before.strip() and after.strip() and any(ch.isalpha() for ch in before + after):
-            return (round(f[0], 2), round(f[2], 2),
-                    before.strip() + ' ' + FIELD_MARK + ' ' + after.strip())
-    return None
+        inked = [i for i in under if chars[i]['c'].strip()]
+        # A letter, a digit, or a mark that belongs to one (a vowel sign): categories
+        # L, N and M, so a field over part of a word in any script is no fixed point.
+        if any(unicodedata.category(chars[i]['c'][:1] or ' ')[0] in 'LNM' for i in inked):
+            continue
+        if taken.intersection(under):
+            continue
+        taken.update(under)
+        entry = [under[0], under[-1], f[0], f[2], None]
+        if any(chars[i]['c'] != '_' for i in inked):
+            # A printed mark (a box, a bullet, a tick): it stays where it was printed
+            # and the words go around it. The piece after it starts where the source's
+            # next character was, but never inside the field.
+            first, last = chars[inked[0]], chars[inked[-1]]
+            entry[2] = min(f[0], first['bbox'][0])
+            entry[3] = max(f[2], last['bbox'][2])
+            # The mark as printed, with the spaces inside it ("( )", "__ / __"), so
+            # its last character is redrawn where it was.
+            entry[4] = [''.join(chars[i]['c'] for i in range(inked[0], inked[-1] + 1)),
+                        round(first['origin'][0], 2)]
+        blanks.append(entry)
+    if not blanks:
+        return None
+    blanks.sort(key=lambda b: b[0])
+    merged = [blanks[0]]
+    for b in blanks[1:]:
+        if (merged[-1][4] is None and b[4] is None
+                and not text[merged[-1][1] + 1:b[0]].strip('_ ')):
+            merged[-1][1] = b[1]
+            merged[-1][2] = min(merged[-1][2], b[2])
+            merged[-1][3] = max(merged[-1][3], b[3])
+        else:
+            merged.append(b)
+    # A piece of words owns the room its ink already takes: where the source printed a
+    # word right up to a fixed point, or right after one, the room ends and starts at
+    # that ink, not 1.5 pt inside it. Without this a line could not hold its own
+    # source words, and one such line kept a whole form as printed (FL HSMV 82040,
+    # "Ft.___ In": the field starts 0.3 pt after "Ft.").
+    # Beside a blank the underscores are the blank's own writing line: they are
+    # dropped with it and come back as its leader. Beside a printed mark they are the
+    # line's own print and stay in the words (review V1 S3: "Age ____ [box] Male"
+    # lost its writing line).
+    def word(c, b):
+        return c['c'].strip() and (b[4] is not None or c['c'] != '_')
+
+    def edge(b):
+        return ' ' if b[4] is not None else '_ '
+    for k, b in enumerate(merged):
+        lo = merged[k - 1][1] + 1 if k else core_start
+        hi = merged[k + 1][0] if k + 1 < len(merged) else core_end
+        before = next((chars[j] for j in range(b[0] - 1, lo - 1, -1) if word(chars[j], b)), None)
+        after = next((chars[j] for j in range(b[1] + 1, hi) if word(chars[j], b)), None)
+        if before is not None:
+            b[2] = max(b[2], before['bbox'][2] + 1.5)
+        if after is not None:
+            # A blank that opens the line (no word before it) ends where the next word
+            # starts, as a printed mark does: the words stay at their printed x instead
+            # of moving back to the field's right edge (89.0.23).
+            opens = k == 0 and before is None
+            b[3] = (after['bbox'][0] - 1.5 if b[4] is not None or opens
+                    else min(b[3], after['bbox'][0] - 1.5))
+    pieces, prev_end = [], core_start
+    for k, b in enumerate(merged):
+        piece = text[prev_end:b[0]].rstrip(edge(b))
+        pieces.append((piece.lstrip(edge(merged[k - 1])) if k else piece).strip())
+        prev_end = b[1] + 1
+    pieces.append(text[prev_end:core_end].lstrip(edge(merged[-1])).strip())
+    words = ''.join(pieces)
+    if not any(ch.isalpha() for ch in words):
+        return None
+    # One blank is a fixed point when words follow it; the piece before it may be empty
+    # (the start of the line, or right after a list marker). Words only before it: the
+    # field is the line's right wall, not a fixed point (89.0.23).
+    if len(merged) == 1 and merged[0][4] is None and not pieces[1]:
+        return None
+    leaders = []
+    for b in merged:
+        if b[4] is not None:
+            leaders.append(None)
+            continue
+        tail = text[b[1] + 1:core_end]
+        dropped = chars[max(core_start, len(text[:b[0]].rstrip('_ '))):
+                        b[1] + 1 + len(tail) - len(tail.lstrip('_ '))]
+        bars = [c['bbox'] for c in dropped if c['c'] == '_']
+        leaders.append([round(min(x[0] for x in bars), 2), round(max(x[2] for x in bars), 2)]
+                       if bars else None)
+    gaps = [[round(b[2], 2), round(b[3], 2)] for b in merged]
+    return (gaps, (' ' + FIELD_MARK + ' ').join(pieces).strip(), leaders,
+            [b[4] for b in merged])
 
 
 def run_length(group, lines):
@@ -860,7 +1086,10 @@ def extract_segments(src, outdir='.', gap=12.0, pages=None, *, typography=False)
                                        'width': round(frame.width, 2),
                                        'height': round(frame.height, 2)}
         obstacles[pno] = page_obstacles(page)
-        for b in page_textdict_without_annots(page)['blocks']:
+        page_blocks = page_textdict_without_annots(page)['blocks']
+        reading = GlyphReading(page, [s for b in page_blocks if b['type'] == 0
+                                      for ln in b['lines'] for s in ln['spans']])
+        for b in page_blocks:
             if b['type'] != 0:
                 continue
             for line in b['lines']:
@@ -895,6 +1124,7 @@ def extract_segments(src, outdir='.', gap=12.0, pages=None, *, typography=False)
                             rotated
                             or s['bbox'][0] - groups[-1]['bbox'][2] < gap):
                         g = groups[-1]
+                        g['members'].append(reading.member(s, len(g['text'])))
                         g['text'] += s['text']
                         # On a +x line each span starts right of the last, so
                         # the first span's left edge is the line's. A line
@@ -926,6 +1156,9 @@ def extract_segments(src, outdir='.', gap=12.0, pages=None, *, typography=False)
                                        or 'Oblique' in s['font']),
                             'dir': [round(ldir[0], 4), round(ldir[1], 4)],
                             'drawing': not rotated and _dingbat(s),
+                            # Internal, never written: offsets into 'text' and the
+                            # glyph reading of each span (glyph_text).
+                            'members': [reading.member(s, 0)],
                             **({'spans': [s]} if typography else {}),
                         })
                 if not typography and not rotated and any(
@@ -987,14 +1220,55 @@ def extract_segments(src, outdir='.', gap=12.0, pages=None, *, typography=False)
                             raw_lines[pno] = raw_char_lines(page)
                         run_len = run_length(g, raw_lines[pno])
                     in_field = None
-                    if not (typography or rotated or marker or dots or tail) and (
-                            INNER_GAP.search(core) or '___' in core):
+                    if not (typography or rotated):
                         if pno not in field_rects:
                             field_rects[pno] = [tuple(w.rect) for w in page.widgets()]
-                        if field_rects[pno]:
+                        # A line needs a look when a field rectangle overlaps its box
+                        # (a printed mark under a field has no six spaces or ___ to
+                        # show it, 89.0.22).
+                        bb = g['bbox']
+                        if any(f[0] < bb[2] and f[2] > bb[0] and f[1] < bb[3] and f[3] > bb[1]
+                               for f in field_rects[pno]):
                             if pno not in raw_lines:
                                 raw_lines[pno] = raw_char_lines(page)
-                            in_field = field_inside(g, raw_lines[pno], field_rects[pno])
+                            # Where the core sits in g['text']: after the marker, and
+                            # (for a line that ends in a leader) before the leader run.
+                            lead = len(g['text']) - len(g['text'].lstrip())
+                            rest = text[m.end():] if m else text
+                            core_lo = lead + (m.end() if m else 0) + len(rest) - len(rest.lstrip())
+                            core_hi = core_lo + len(dm.group(1).rstrip()) if dm else None
+                            in_field = fields_inside(g, raw_lines[pno], field_rects[pno],
+                                                     core_lo, core_hi)
+                    ink_x1 = None
+                    if g.get('dir', [1.0, 0.0])[:2] == [1.0, 0.0] and not g['drawing']:
+                        # The page's width in the space retypeset measures in
+                        # (its unrotated_frame; not imported, to keep this module
+                        # free of retypeset).
+                        old_limit = (page.rect * page.derotation_matrix).width - 33.5
+                        if g['bbox'][2] > old_limit:
+                            if pno not in raw_lines:
+                                raw_lines[pno] = raw_char_lines(page)
+                            chars = _group_chars(g, raw_lines[pno])
+                            ink = [c['bbox'][2] for c in chars or () if c['c'].strip()]
+                            if ink:
+                                ink_x1 = round(max(ink), 2)
+                            elif g['text'] != g['text'].rstrip():
+                                # Blanks at the end and no characters to measure
+                                # them by: the line claims no room past the margin.
+                                ink_x1 = round(min(g['bbox'][2], old_limit), 2)
+                        elif (not typography and g['text'] != g['text'].rstrip()
+                              and any(f[0] < g['bbox'][2] and f[2] > g['bbox'][0]
+                                      and f[1] < g['bbox'][3] and f[3] > g['bbox'][1]
+                                      for f in field_rects.get(pno, ()))):
+                            # A line whose box takes in the blanks after its last word,
+                            # with a field over them: the field is the line's right wall
+                            # where the ink ends, not where the blanks end (89.0.22).
+                            if pno not in raw_lines:
+                                raw_lines[pno] = raw_char_lines(page)
+                            chars = _group_chars(g, raw_lines[pno])
+                            ink = [c['bbox'][2] for c in chars or () if c['c'].strip()]
+                            if ink:
+                                ink_x1 = round(max(ink), 2)
                     seg = {
                         'id': sid, 'page': pno,
                         'bbox': [round(v, 2) for v in g['bbox']],
@@ -1018,18 +1292,45 @@ def extract_segments(src, outdir='.', gap=12.0, pages=None, *, typography=False)
                         'dir': g.get('dir', [1.0, 0.0]),
                         # A rotated run's source length along its direction.
                         **({'run_len': run_len} if run_len is not None else {}),
-                        'text': g['text'], 'marker': marker,
+                        'text': g['text'],
+                        # The run as its fonts name its glyphs, only where that
+                        # differs from the declared text (ActualText) and every
+                        # part of it pairs one to one.
+                        **({'glyph_text': gt}
+                           if (gt := glyph_text_of(g['members'], g['text'])) is not None
+                           and gt != g['text'] else {}),
+                        'marker': marker,
                         'gap': marker_gap, 'core': core,
                         **({'body_dx': body_dx} if body_dx is not None else {}),
                         'dots': dots or '', 'tail': tail,
                         # Where the label's ink ended before its leaders.
                         **({'core_x1': core_x1} if core_x1 is not None else {}),
+                        # Where the line's ink ends, for a line whose box runs past the
+                        # page margin: the room it owns is its ink, not the blanks
+                        # after it (a box includes trailing spaces; 89.0.21).
+                        **({'ink_x1': ink_x1} if ink_x1 is not None else {}),
                         'passthrough': passes_through(core) or g['drawing'],
                         # retypeset replays a drawing's source glyphs.
                         **({'drawing': True} if g['drawing'] else {}),
                         # A form field inside the sentence: where it sits, and the
                         # text the engine sends with the field as FIELD_MARK.
-                        **({'field_gap': [in_field[0], in_field[1]], 'field_core': in_field[2]} if in_field else {}),
+                        # One entry per blank in field_gaps / field_leaders (89.0.22);
+                        # a line with exactly one blank also carries the single-blank
+                        # keys field_gap / field_leader (89.0.21).
+                        **({'field_gaps': in_field[0], 'field_core': in_field[1],
+                            'field_leaders': in_field[2]} if in_field else {}),
+                        # A printed mark under a field (a box character): None for a blank,
+                        # [characters, x of the first] for a mark; only written when one
+                        # fixed point is a mark. Such a line has no single-blank keys.
+                        **({'field_glyphs': in_field[3]}
+                           if in_field and any(in_field[3]) else {}),
+                        **({'field_gap': in_field[0][0]}
+                           if in_field and len(in_field[0]) == 1 and not any(in_field[3]) else {}),
+                        # The blank's own line the reader writes on, when the gap
+                        # was printed as underscores; retypeset refills it (89.0.21).
+                        **({'field_leader': in_field[2][0]}
+                           if in_field and len(in_field[0]) == 1 and in_field[2][0]
+                           and not any(in_field[3]) else {}),
                     }
                     if typography:
                         occurrence_id = f's{sid}'

@@ -469,6 +469,16 @@ def missing_glyphs(font, text):
     return out
 
 
+def search_copy(font, text):
+    """(text to set, missing). The invisible search copy of a run already painted from its
+    source glyphs: each character `font` cannot draw is set as U+0020 and listed in `missing`;
+    the caller carries the exact text in /ActualText (wrap_last_bt_actualtext)."""
+    missing = set(missing_glyphs(font, text))
+    if not missing:
+        return text, ()
+    return ''.join(' ' if ch in missing else ch for ch in text), tuple(sorted(missing))
+
+
 # --------------------------------------------------------- document metadata
 _DC_LANG = re.compile(r'(<dc:language>)(.*?)(</dc:language>)', re.S)
 _RDF_LI = re.compile(r'(<rdf:li[^>]*>)(.*?)(</rdf:li>)', re.S)
@@ -1019,14 +1029,57 @@ def _right_limit(page_rect, seg, segs, widgets, drawn_boxes=None):
     """The horizontal budget; ordinary neighbours retain their arithmetic."""
     x0 = seg['origin'][0]
     y0, y1 = seg['bbox'][1], seg['bbox'][3]
-    lim = page_rect.width - 32
+    # A line owns the room its ink already takes: a word the form prints past the
+    # margin keeps room to its own printed right edge (the ink, not the blanks
+    # after it), never past the page (89.0.21).
+    own = seg.get('ink_x1', seg['bbox'][2])
+    lim = max(page_rect.width - 32, min(own, page_rect.width) + 1.5)
     for _, box in _row_obstacles(seg, segs, drawn_boxes):
         lim = min(lim, box[0])
     for rect in widgets:
         if rect.x0 > x0 + 1 and not (rect.y1 < y0 + 1 or rect.y0 > y1 - 1):
-            if rect.x0 > seg['bbox'][2] - 2:
-                lim = min(lim, rect.x0)
+            if rect.x0 > seg.get('ink_x1', seg['bbox'][2]) - 2:
+                # The wall never cuts into the line's own ink: a field that starts
+                # 0.3 pt after the last letter leaves the line the room it already
+                # takes, so its own source words still fit (89.0.22).
+                lim = min(lim, max(rect.x0, seg['ink_x1'] + 1.5) if 'ink_x1' in seg
+                          else rect.x0)
     return lim - 1.5
+
+
+def _field_gaps(seg):
+    """The fixed points of a line: field_gaps, or the one field_gap an older work
+    directory carries; [] when the line has none."""
+    gaps = seg.get('field_gaps')
+    if gaps:
+        return gaps
+    return [seg['field_gap']] if seg.get('field_gap') else []
+
+
+def _marks_kept(answer, glyphs):
+    """True when an answer drawn whole still carries every printed mark of the line,
+    as many times as the line prints it. Spaces are not compared: "[ ]" is "[ ]"
+    however the answer spaces it."""
+    squashed = ''.join(answer.split())
+    wanted = {}
+    for glyph in glyphs:
+        if glyph:
+            key = ''.join(glyph[0].split())
+            wanted[key] = wanted.get(key, 0) + 1
+    return all(squashed.count(key) >= n for key, n in wanted.items())
+
+
+def piece_rooms(seg, ox, right):
+    """[(start_x, room)] for the N + 1 pieces of a line with N fixed points
+    (seg['field_gaps']): piece 0 starts at ox, piece i at x1 + 1.5 of fixed point
+    i - 1; a piece's room ends 1.5 before the next fixed point's x0, the last
+    piece's at `right`. Room may be negative; the caller clamps."""
+    rooms, start = [], ox
+    for x0, x1 in _field_gaps(seg):
+        rooms.append((start, x0 - 1.5 - start))
+        start = x1 + 1.5
+    rooms.append((start, right - start))
+    return rooms
 
 
 def _rotated_text_box(page, writer, morph):
@@ -1091,6 +1144,15 @@ def _glyph_inks(path, font, chars):
         units = face['head'].unitsPerEm
         for char in sorted(chars):
             gid = font.has_glyph(ord(char), fallback=False)
+            if not gid and missing_glyphs(font, char):
+                # A character the face lacks has no outline here. The caller ran check_glyphs on
+                # the same text first, so the miss is already a per-line glyph refusal that names
+                # the line and its page. Glyph 0 is no one's glyph, so it is not a collision.
+                # check_glyphs skips control and format characters and \n \r \t, so one of those
+                # is not refused there and keeps the old path below: it takes glyph 0's ink, or
+                # collides with another such character.
+                inks[char] = None
+                continue
             if gid in codes and codes[gid] != char:
                 _typography_failure('unsupported-typography-construct',
                                     'distinct authored characters share a glyph; exact text cannot be attested')
@@ -1612,7 +1674,11 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
         if ratio >= SCALE_MIN:
             return
         shown = (key or '')[:50]
-        if opted or key in allow_scale:
+        # A run that is not drawn at all (ratio 0) is reported whatever was accepted
+        # for its text: `allow_scale` is keyed by the text, and another printing of
+        # the same words accepted at a real size must not let this one vanish
+        # (89.0.22, review V1 B1).
+        if ratio > 0 and (opted or key in allow_scale):
             log.info(f'  note: p{pno} scaled to {ratio:.2f}x (allow_scale): {shown}')
             return
         overflow.append((pno, ratio, key))
@@ -2125,8 +2191,17 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
     unmapped_dropped = []
     unmapped_kept = 0
     source_glyph_jobs = {}
+    # Lines kept as printed whose outlines are on the page: each is still owed
+    # an invisible copy of its text, so it reads, searches and copies.
+    search_jobs = {}
     source_glyphs_refused = []
+    accounted_rows = []
+    glyph_rows = []
+    unmapped_accounted_rows = []
+    # Glyphs a run reached for, per page: the two accounted calls for one page share it.
+    reached_glyphs = {}
     glyph_misses = []
+    actualtext_rows = []
     seen_glyph_miss = set()
 
     def check_glyphs(pno, font, text, key, label):
@@ -2195,6 +2270,8 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
         # Runs whose source glyphs were replayed: set as invisible text only.
         hidden_writers = {}
         rtl_jobs = []
+        # Invisible search copies of replayed runs holding a character no face has.
+        actual_jobs = []
         shaped_jobs = []
         # One writer per rotated run: a morph rotates a whole TextWriter
         # about a single pivot, and each run must turn about its own origin.
@@ -2248,7 +2325,10 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
             ov = override_for(pno, text)
             if (seg['core'] in source_glyphs and T.get(seg['core']) == seg['core']
                     and not ov):
-                source_glyph_jobs.setdefault(pno, []).append(seg)
+                if id(seg) not in replayed_ids:  # its outlines are not on the page yet
+                    source_glyph_jobs.setdefault(pno, []).append(seg)
+                else:  # already painted above; only its search copy is owed
+                    search_jobs.setdefault(pno, []).append(seg)
                 continue
             fs = seg['size']
             cap = scale_caps.get(str(seg.get('id')))
@@ -2339,9 +2419,27 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
                 # Helvetica cannot draw is set in the job's own role face instead,
                 # which may carry those symbols; check_glyphs still refuses when
                 # neither face has them (dogfood 2026-10-10, six government forms).
-                if any(not ch.isspace() and not f.has_glyph(ord(ch)) for ch in raw):
+                # Either test switches: the old one (any non-space character Helvetica lacks)
+                # so no run that places today changes its face, and the new one so a space
+                # Helvetica lacks no longer fails check_glyphs.
+                if missing_glyphs(f, raw) or any(
+                        not ch.isspace() and not f.has_glyph(ord(ch)) for ch in raw):
                     f = role(seg['bold'], seg.get('italic'))
                     label = 'role face (pass-through)'
+                if id(seg) in replayed_ids:
+                    # Its visible shapes are already painted from the source glyphs. This is
+                    # only the invisible search copy, so a character no face has must not
+                    # fail the job.
+                    shown, missing = search_copy(f, raw)
+                    psize = fs * cap if cap else fs
+                    x = mirror_left(ox, f.text_length(shown, psize), frame.width)
+                    if missing:
+                        actual_jobs.append((x, oy, shown, f, psize, int(seg.get('color', 0)), raw))
+                        actualtext_rows.append({'page': pno, 'segment_id': seg.get('id'),
+                                                'codepoints': [f'U+{ord(c):04X}' for c in missing]})
+                    else:
+                        tw.append((x, oy), raw, font=f, fontsize=psize)
+                    continue
                 check_glyphs(pno, f, raw, raw, label)
                 if rot:
                     place_rotated(ox, oy, [(raw, f, fs)],
@@ -2350,6 +2448,30 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
                 psize = fs * cap if cap else fs
                 tw.append((mirror_left(ox, f.text_length(raw, psize), frame.width),
                            oy), raw, font=f, fontsize=psize)
+                continue
+            gaps = _field_gaps(seg)
+
+            def pieceable(answer):
+                return bool(gaps) and answer.count(FIELD_MARK) == len(gaps) and not (
+                    rot or mirror or '‖' in answer or has_inline_markup(answer)
+                    or needs_shaping(answer) or is_rtl_text(answer))
+            if (gaps and jp == core and FIELD_MARK not in jp and seg.get('field_core')
+                    and pieceable(seg['field_core'])):
+                # A line handed back its own source words still has its fixed points:
+                # it is drawn piece by piece like any answer, each source piece in the
+                # room it was printed in. Drawn whole in another face, its words moved
+                # under the fields and the line went on to be kept as printed glyphs
+                # (FL HSMV 82040, 89.0.22). Only where the pieces can be drawn: a
+                # rotated, mirrored or shaped line keeps its whole-line drawing.
+                jp = seg['field_core']
+            pieced = pieceable(jp)
+            if FIELD_MARK in jp and not pieced:
+                # A field mark is never drawn. An answer with more or fewer marks
+                # than the line has fixed points, or with marks on a line that cannot
+                # be drawn in pieces, is reported as not drawn, so the line goes back
+                # to its source words (several delivery faces have a glyph for
+                # U+FFFC, which would otherwise be printed; review V1 S2, S6).
+                consider_ratio(pno, core, 0.0)
                 continue
             if has_inline_markup(jp) and not rot:
                 # Mixed weights inside one line: the Story engine resolves
@@ -2388,64 +2510,6 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
                                     fs * cap if cap else fs, int(seg.get('color', 0)),
                                     avail, core, plain, imarker, cap or 1.0, wd))
                 continue
-            if seg.get('field_gap') and jp.count(FIELD_MARK) == 1 and not (
-                    rot or mirror or marker or '‖' in jp
-                    or needs_shaping(jp) or is_rtl_text(jp)):
-                # A form field inside the sentence (IES certificate, 2026-10-24):
-                # the words before the field's mark end before the field, the rest
-                # start after it, both at one size, each in its own room.
-                gx0, gx1 = seg['field_gap']
-                head, rest = (piece.strip() for piece in jp.split(FIELD_MARK))
-                f = role(seg['bold'], seg.get('italic'), core, wd)
-                check_glyphs(pno, f, head + rest, core, role_label(seg['bold'], seg.get('italic'), wd))
-                start = gx1 + 1.5
-                rooms = ((head, gx0 - 1.5 - ox), (rest, right_limit(pno, seg, segs) - start))
-                fs2 = fs
-                for words, room in rooms:
-                    w = f.text_length(words, fs)
-                    if w > 0:
-                        fs2 = min(fs2, fs * max(room, 0.0) / w)
-                if cap:
-                    fs2 = min(fs2, fs * cap)
-                if fs and fs2 < fs:
-                    consider_ratio(pno, core, fs2 / fs)
-                if fs2 > 0:
-                    if head:
-                        tw.append((ox, oy), head, font=f, fontsize=fs2)
-                    if rest:
-                        tw.append((start, oy), rest, font=f, fontsize=fs2)
-                continue
-            parts = []
-            if marker:
-                mk_font = helv_role(mbold, seg.get('italic'))
-                check_glyphs(pno, mk_font, mk, core,
-                             'Helvetica (list marker)')
-                parts.append((mk, mk_font))
-            if '‖' in jp:
-                bp, rp = jp.split('‖', 1)
-                parts.append((bp, role(True, seg.get('italic'), core, wd)))
-                parts.append((rp, role(False, seg.get('italic'), core, wd)))
-            else:
-                parts.append((jp, role(seg['bold'], seg.get('italic'), core, wd)))
-            part_labels = {id(font_r): 'regular', id(font_b): 'bold',
-                           id(font_i): 'italic', id(font_bi): 'bold-italic'}
-            for wname, wfonts in narrow_fonts.items():
-                for wf, rname in zip(wfonts, ('regular', 'bold', 'italic', 'bold-italic')):
-                    part_labels.setdefault(id(wf), f'{rname} ({wname})')
-            for t, f in parts:
-                check_glyphs(pno, f, t, core, _font_label(f, part_labels))
-            if rot and (dots or tail):
-                # Dot leaders are refilled only along a horizontal line. On a
-                # rotated one they are dropped, but the tail after them (the
-                # currency sign extract records) is content and is kept.
-                if tail:
-                    check_glyphs(pno, helv, tail, core, 'Helvetica (tail)')
-                    parts.append((' ' + tail, helv))
-                if dots:
-                    leaders_dropped.append((pno, core))
-            wsum = sum(part_adv(i, t, f, fs) for i, (t, f) in enumerate(parts))
-            rtl_body = is_rtl_text(jp)
-            shaped = needs_shaping(jp)
             def leader_geometry():
                 end = seg['bbox'][2] - (
                     helv.text_length(tail, fs) + 2 if tail else 0)
@@ -2482,6 +2546,112 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
                     check_glyphs(pno, helv, tail, core, 'Helvetica (tail)')
                     tw.append((cur_end + 2, oy), tail, font=helv, fontsize=fs)
 
+            if seg.get('field_glyphs') and gaps and not pieced and not _marks_kept(
+                    jp, seg['field_glyphs']):
+                # A line with a printed box that cannot be drawn piece by piece,
+                # and whose answer does not carry every box character itself (an
+                # answer made from the core, with no marks, does, and is drawn
+                # whole as before): drawn whole, a box would be lost with nothing
+                # to say so. Reported as not drawn, so the line is kept as printed.
+                consider_ratio(pno, core, 0.0)
+                continue
+            if pieced:
+                # Form fields inside the sentence (IES certificate, 2026-10-24;
+                # every blank of the line, 89.0.22): a field is a fixed point, the
+                # words between fixed points end before the next one and start
+                # after the last, all at one size, each piece in its own room.
+                pieces = [piece.strip() for piece in jp.split(FIELD_MARK)]
+                f = role(seg['bold'], seg.get('italic'), core, wd)
+                glyphs = seg.get('field_glyphs') or []
+                check_glyphs(pno, f, ''.join(pieces) + ''.join(g[0] for g in glyphs if g), core,
+                             role_label(seg['bold'], seg.get('italic'), wd))
+                px0 = ox
+                if marker:
+                    # A numbered line: the body starts where the source's did (not
+                    # rescaled), the marker is drawn as the plain path draws it.
+                    mfont = helv_role(mbold, seg.get('italic'))
+                    check_glyphs(pno, mfont, mk, core, 'Helvetica (list marker)')
+                    px0 = ox + marker_adv(mfont, fs)
+                piece_right = right_limit(pno, seg, segs)
+                if dots:
+                    # A line that ends in a leader: the last piece ends where the
+                    # plain dots path ends its label, and the leader comes back
+                    # after it.
+                    cur_end, label_max = leader_geometry()
+                    piece_right = min(piece_right, ox + label_max)
+                spots = piece_rooms(seg, px0, piece_right)
+                fs2 = fs
+                for words, (_, room) in zip(pieces, spots):
+                    w = f.text_length(words, fs)
+                    if w > 0:
+                        fs2 = min(fs2, fs * max(room, 0.0) / w)
+                if cap:
+                    fs2 = min(fs2, fs * cap)
+                if fs and fs2 < fs:
+                    consider_ratio(pno, core, fs2 / fs)
+                if fs2 > 0:
+                    if marker:
+                        tw.append((ox, oy), mk, font=mfont, fontsize=fs2)
+                    for words, (px, _) in zip(pieces, spots):
+                        if words:
+                            tw.append((px, oy), words, font=f, fontsize=fs2)
+                    for glyph in glyphs:
+                        if glyph:
+                            # A printed mark stays where it was printed, at the
+                            # source size: the box keeps the size of the control
+                            # on top of it even when the words shrink.
+                            tw.append((glyph[1], oy), glyph[0], font=f, fontsize=fs)
+                    leaders = seg.get('field_leaders') or [seg.get('field_leader')]
+                    for i, leader in enumerate(leaders[:len(gaps)]):
+                        if leader:
+                            # The line the reader writes on was dropped with the
+                            # gap: refill it from the source's own underscores,
+                            # anchored right, never longer than they were and
+                            # never into the words (89.0.21).
+                            bar_x0, bar_x1 = leader
+                            if pieces[i]:
+                                bar_x0 = max(spots[i][0] + f.text_length(pieces[i], fs2) + 1, bar_x0)
+                            bar_x1 = min(spots[i + 1][0] - 1, bar_x1)
+                            bar_w = helv.text_length('_', fs)
+                            bars = max(0, int((bar_x1 - bar_x0) / bar_w))
+                            if bars:
+                                tw.append((bar_x1 - bars * bar_w, oy), '_' * bars, font=helv, fontsize=fs)
+                    if dots:
+                        px, _ = spots[-1]
+                        fill_leaders(px + f.text_length(pieces[-1], fs2) if pieces[-1] else px,
+                                     cur_end)
+                continue
+            parts = []
+            if marker:
+                mk_font = helv_role(mbold, seg.get('italic'))
+                check_glyphs(pno, mk_font, mk, core,
+                             'Helvetica (list marker)')
+                parts.append((mk, mk_font))
+            if '‖' in jp:
+                bp, rp = jp.split('‖', 1)
+                parts.append((bp, role(True, seg.get('italic'), core, wd)))
+                parts.append((rp, role(False, seg.get('italic'), core, wd)))
+            else:
+                parts.append((jp, role(seg['bold'], seg.get('italic'), core, wd)))
+            part_labels = {id(font_r): 'regular', id(font_b): 'bold',
+                           id(font_i): 'italic', id(font_bi): 'bold-italic'}
+            for wname, wfonts in narrow_fonts.items():
+                for wf, rname in zip(wfonts, ('regular', 'bold', 'italic', 'bold-italic')):
+                    part_labels.setdefault(id(wf), f'{rname} ({wname})')
+            for t, f in parts:
+                check_glyphs(pno, f, t, core, _font_label(f, part_labels))
+            if rot and (dots or tail):
+                # Dot leaders are refilled only along a horizontal line. On a
+                # rotated one they are dropped, but the tail after them (the
+                # currency sign extract records) is content and is kept.
+                if tail:
+                    check_glyphs(pno, helv, tail, core, 'Helvetica (tail)')
+                    parts.append((' ' + tail, helv))
+                if dots:
+                    leaders_dropped.append((pno, core))
+            wsum = sum(part_adv(i, t, f, fs) for i, (t, f) in enumerate(parts))
+            rtl_body = is_rtl_text(jp)
+            shaped = needs_shaping(jp)
             if dots and (shaped or rtl_body) and not mirror and not rot:
                 # The label goes through the Story engine (shaped) or a
                 # right-to-left TextWriter; the leaders are still ordinary
@@ -2649,6 +2819,11 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
             w.write_text(page, color=rgb_of(cint))
         for cint, w in hidden_writers.items():
             w.write_text(page, color=rgb_of(cint), render_mode=3)
+        for (ax, ay, shown, fnt, fsz, cint, logical) in actual_jobs:
+            atw = pymupdf.TextWriter(page.rect)
+            atw.append((ax, ay), shown, font=fnt, fontsize=fsz)
+            atw.write_text(page, color=rgb_of(cint), render_mode=3)
+            wrap_last_bt_actualtext(page, logical)
         for (rtw, cint, morph, logical) in rot_jobs:
             rtw.write_text(page, color=rgb_of(cint), morph=morph)
             if logical:
@@ -2679,7 +2854,13 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
         if original:
             with pymupdf.open(original) as source_doc:
                 for pno, jobs in sorted(unmapped_jobs.items()):
-                    kept, refused = replay_unmapped(source_doc, doc[pno], pno, jobs)
+                    kept, refused = replay_unmapped(source_doc, doc[pno], pno, jobs,
+                                                    page_segments=[s for s in segments
+                                                                   if s['page'] == pno],
+                                                    accounted=unmapped_accounted_rows,
+                                                    by_glyph_text=True,
+                                                    replayed_by_glyph=glyph_rows,
+                                                    reserved=reached_glyphs.setdefault(pno, set()))
                     unmapped_kept += len(kept)
                     unmapped_dropped.extend(refused)
         else:
@@ -2692,13 +2873,48 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
         if original:
             with pymupdf.open(original) as source_doc:
                 for pno, jobs in sorted(source_glyph_jobs.items()):
-                    _, refused = replay_unmapped(source_doc, doc[pno], pno, jobs)
+                    kept, refused = replay_unmapped(source_doc, doc[pno], pno, jobs,
+                                                    page_segments=[s for s in segments
+                                                                   if s['page'] == pno],
+                                                    accounted=accounted_rows,
+                                                    by_glyph_text=True,
+                                                    replayed_by_glyph=glyph_rows,
+                                                    reserved=reached_glyphs.setdefault(pno, set()))
                     source_glyphs_refused.extend(refused)
+                    search_jobs.setdefault(pno, []).extend(seg for seg in jobs if id(seg) in kept)
         else:
             source_glyphs_refused.extend(
                 {'page': pno, 'segment_id': seg.get('id'), 'core': seg.get('core'),
                  'reason': 'no-original'}
                 for pno, jobs in sorted(source_glyph_jobs.items()) for seg in jobs)
+
+    for pno, jobs in sorted(search_jobs.items()):
+        page = doc[pno]
+        hidden = {}
+        for seg in jobs:
+            raw = seg['text'].rstrip()
+            # Never set from U+FFFD; a rotated line would need its own matrix.
+            if not raw or UNMAPPED in raw or is_rotated(*seg_dir(seg)):
+                continue
+            f = role(seg['bold'], seg.get('italic'))
+            shown, missing = search_copy(f, raw)
+            cint = int(seg.get('color', 0))
+            at = tuple(seg['origin'])
+            if missing:
+                atw = pymupdf.TextWriter(page.rect)
+                atw.append(at, shown, font=f, fontsize=seg['size'])
+                atw.write_text(page, color=(((cint >> 16) & 255) / 255.0, ((cint >> 8) & 255) / 255.0,
+                                            (cint & 255) / 255.0), render_mode=3)
+                wrap_last_bt_actualtext(page, raw)
+                actualtext_rows.append({'page': pno, 'segment_id': seg.get('id'),
+                                        'codepoints': [f'U+{ord(c):04X}' for c in missing]})
+            else:
+                if cint not in hidden:
+                    hidden[cint] = pymupdf.TextWriter(page.rect)
+                hidden[cint].append(at, raw, font=f, fontsize=seg['size'])
+        for cint, w in hidden.items():
+            w.write_text(page, color=(((cint >> 16) & 255) / 255.0, ((cint >> 8) & 255) / 255.0,
+                                      (cint & 255) / 255.0), render_mode=3)
 
     for (pno, r, html, align, size, lh, color, merge_key, merge_opt,
          boxed) in merge_jobs:
@@ -3063,7 +3279,12 @@ def run_retypeset(stripped, segf, trf, out, *, progress=None, cancel=None,
         warnings=tuple({'kind': 'leaders_dropped', 'page': p, 'core': c}
                        for p, c in leaders_dropped) +
                  tuple(dict(row, kind='source_not_retained') for row in unretained) +
-                 tuple(dict(row, kind='unmapped_text_not_drawn') for row in unmapped_dropped))
+                 tuple(dict(row, kind='unmapped_text_not_drawn') for row in unmapped_dropped) +
+                 tuple(dict(row, kind='search_text_actualtext') for row in actualtext_rows) +
+                 tuple(dict(row, kind='source_glyphs_accounted') for row in accounted_rows) +
+                 tuple(dict(row, kind='replayed_by_glyph_codes') for row in glyph_rows) +
+                 tuple(dict(row, kind='unmapped_text_accounted')
+                       for row in unmapped_accounted_rows))
 
 
 def main(argv=None):

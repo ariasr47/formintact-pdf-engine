@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 import pymupdf
 
@@ -34,9 +35,17 @@ _BAND = 0.7
 _INSET = 0.5
 
 
-def _letters(doc, number: int) -> Iterator[tuple[tuple[float, float, float, float], float, float]]:
+# MuPDF's span flags for text a reader can see: filled or stroked.
+_SEEN = 16 | 32
+
+
+def _letters(
+    doc, number: int, *, seen_only: bool = False
+) -> Iterator[tuple[tuple[float, float, float, float], float, float]]:
     """(band, baseline, size) for every horizontal letter or digit page `number`'s own
-    content draws. MuPDF's text includes annotation appearances (a field's value, and
+    content draws. `seen_only` leaves out invisible text: the library draws an unchanged
+    line from its source shapes and sets invisible text over it for search, and those
+    letters cover nothing. MuPDF's text includes annotation appearances (a field's value, and
     G-28's barcode value once `NeedAppearances` rebuilds it), so the page's annotation
     list is dropped from this in-memory copy first; nothing is saved. Dropping the list
     takes milliseconds where deleting FL-150's 266 widgets one by one took 9 s."""
@@ -47,6 +56,8 @@ def _letters(doc, number: int) -> Iterator[tuple[tuple[float, float, float, floa
             if abs(line["dir"][1]) > 0.01:
                 continue  # rotated text is placed by its own rules (`rotated_neighbours`)
             for span in line["spans"]:
+                if seen_only and not span["char_flags"] & _SEEN:
+                    continue
                 size = float(span["size"])
                 for char in span["chars"]:
                     if char["c"].isalnum():
@@ -99,11 +110,24 @@ def _owner(rows: list[dict], letter, base: float, size: float) -> str | None:
     return best[1] if best else None
 
 
+class Cover(NamedTuple):
+    cores: set[str]  # lines whose drawn letters land inside a field the source left free
+    unnamed: int  # such letters no line could be named for
+    unnamed_pages: frozenset[int]  # 0-based pages those letters were found on
+
+
 def covering_cores(
     source_pdf: Path, placed_pdf: Path, rows: Iterable[dict]
 ) -> tuple[set[str], int]:
     """(cores whose drawn letters land inside a form field the source left free of
     letters, count of such letters no line could be named for)."""
+    cover = covering(source_pdf, placed_pdf, rows)
+    return cover.cores, cover.unnamed
+
+
+def covering(source_pdf: Path, placed_pdf: Path, rows: Iterable[dict]) -> Cover:
+    """`covering_cores` plus the pages the unnamed letters were found on. The source side
+    ignores hidden letters: a field whose only label is invisible text is free."""
     by_page: dict[int, list[dict]] = {}
     for row in rows:
         core, origin = row.get("core"), row.get("origin")
@@ -112,6 +136,7 @@ def covering_cores(
             by_page.setdefault(row.get("page"), []).append(row)
     cores: set[str] = set()
     unnamed = 0
+    unnamed_pages: set[int] = set()
     with pymupdf.open(str(source_pdf)) as source, pymupdf.open(str(placed_pdf)) as placed:
         fields_of: dict[int, list[tuple[float, float, float, float]]] = {}
         for number in range(min(source.page_count, placed.page_count)):
@@ -124,16 +149,17 @@ def covering_cores(
                 if not rect.is_empty:
                     fields_of.setdefault(number, []).append(tuple(rect))
         for number, fields in fields_of.items():
-            labelled = {field for band, _base, _size in _letters(source, number)
+            labelled = {field for band, _base, _size in _letters(source, number, seen_only=True)
                         for field in _near(_rows(fields), band) if _under(band, field)}
             free = _rows([field for field in fields if field not in labelled])
             if not free:
                 continue
-            for band, base, size in _letters(placed, number):
+            for band, base, size in _letters(placed, number, seen_only=True):
                 if any(_under(band, field) for field in _near(free, band)):
                     core = _owner(by_page.get(number, []), band, base, size)
                     if core is None:
                         unnamed += 1
+                        unnamed_pages.add(number)
                     else:
                         cores.add(core)
-    return cores, unnamed
+    return Cover(cores, unnamed, frozenset(unnamed_pages))

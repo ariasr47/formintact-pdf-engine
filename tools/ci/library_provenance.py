@@ -248,7 +248,7 @@ BARCODE_FIELDS_RELEASE = {
 # placement pass does not rebuild, save and reopen the same one-page probe again. Output is
 # identical. Only source_retention differs from 89.0.17. The pin was derived from the
 # committed owner tree before the candidate record or any artifact was written.
-ADOPTED_RELEASE = {
+OBSERVATION_CACHE_RELEASE = {
     "scope": "behavior-release", "version": "89.0.18",
     "release_id": "pdf-translate-89.0.18-observation-cache",
     "adopted_owner_revision": "c7cbdb7601c0bea831a3960169dea714b6f39d9b",
@@ -256,11 +256,84 @@ ADOPTED_RELEASE = {
     "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
     "modules": 27,
 }
+# 2026-12-05 permanent fix: a source-glyph line whose box holds a neighbour's glyph is
+# replayed with an accounted rule (source_retention), a copied-through character no face
+# has keeps an exact search copy and a warning (retypeset), a kept line is painted once and
+# keeps its search text, and a character the face lacks no longer collides at glyph 0. The
+# pin was derived from the committed owner tree before the candidate record or any
+# artifact was written.
+PERMANENT_FIX_RELEASE = {
+    "scope": "behavior-release", "version": "89.0.19",
+    "release_id": "pdf-translate-89.0.19-permanent-fix",
+    "adopted_owner_revision": "f1492fb94e8fa15f4d1bb1c57d1de7ab58df814a",
+    "source_digest": "bfd4971e10dbff5015071e579537a7851677780d26fe542d4135e9dece5dd5fb",
+    "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
+    "modules": 27,
+}
+# 2026-12-05 glyph names: a run whose declared text (ActualText) differs from the names its
+# own font gives its glyphs carries both (extract_segments, strip_text); where the redraw from
+# source glyphs refuses on the declared text it is checked once more, by the same exact rule,
+# against the font's names (source_retention), and the accounted second pass also runs for
+# runs that have no Unicode (retypeset). The pin was derived from the committed owner tree
+# before the candidate record or any artifact was written.
+GLYPH_NAMES_RELEASE = {
+    "scope": "behavior-release", "version": "89.0.20",
+    "release_id": "pdf-translate-89.0.20-glyph-names",
+    "adopted_owner_revision": "e964c0a9866a44d4c964172586aa52427533d1ac",
+    "source_digest": "3e1e24df2ab626c8ce40bcda86fc5f8990c00c97f2ccf32937c62001b223cf99",
+    "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
+    "modules": 27,
+}
+# 2026-12-10 own room: a line's right room reaches at least the right edge of its own ink,
+# so a word the form prints past the page margin keeps the room it already takes (retypeset,
+# with the ink edge recorded by extract_segments); the text removal also cleans soft-mask
+# groups (strip_text); a blank inside a sentence keeps its printed underscores
+# (extract_segments, retypeset). The pin was derived from the committed owner tree before the
+# candidate record or any artifact was written.
+OWN_ROOM_RELEASE = {
+    "scope": "behavior-release", "version": "89.0.21",
+    "release_id": "pdf-translate-89.0.21-own-room",
+    "adopted_owner_revision": "813c7a91583db072ad70e08e6262eb38126b1530",
+    "source_digest": "7d5bddb4c49e9bbce1111dce3d0e7b6ce9dbb3677449a6cbed2be1b61a6f8b77",
+    "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
+    "modules": 27,
+}
+# 2026-12-10 every field: a line that holds several fill-in fields is drawn in pieces around
+# every one of them. A field over blanks, or over a printed mark that is no letter or digit (a
+# tick box), is a fixed point: the mark stays where it was printed and the words go in the rooms
+# between fixed points (extract_segments records them, retypeset draws the pieces). A field that
+# starts under the blanks after a line's last word is that line's right wall. A line that cannot
+# be drawn is always reported, and a field mark is never printed. The pin was derived from the
+# committed owner tree before the candidate record or any artifact was written.
+EVERY_FIELD_RELEASE = {
+    "scope": "behavior-release", "version": "89.0.22",
+    "release_id": "pdf-translate-89.0.22-every-field",
+    "adopted_owner_revision": "a6d4425dd1cb3c726d913063dd748534eb2d7880",
+    "source_digest": "fd5a128e6489192d33af46bd89eaf03660e4cafbaa311a16908b5918f2c4b427",
+    "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
+    "modules": 27,
+}
+# 2026-12-11 field first: a line that starts with a fill-in field is drawn around it. A label
+# whose first space lies under its own tick box starts at its first letter even when the form
+# prints two characters at that spot; one blank that opens a line, or follows a list marker, is
+# a fixed point; the words after such a blank keep their printed place (extract_segments). The
+# pin was derived from the committed owner tree before the candidate record or any artifact was
+# written.
+ADOPTED_RELEASE = {
+    "scope": "behavior-release", "version": "89.0.23",
+    "release_id": "pdf-translate-89.0.23-field-first",
+    "adopted_owner_revision": "b413dbe2b9519db4494d8ca85a8994c851443a99",
+    "source_digest": "cf570cfe1f02d730d3980717f095eb7d16beb725e2b43f1ab6f27d28de8a5197",
+    "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
+    "modules": 27,
+}
 DEFAULT_VERSION = ADOPTED_RELEASE["version"]
 MODULE_COUNTS = {"89.0.0": 26, "89.0.1": 27, "89.0.2": 27, "89.0.3": 27, "89.0.4": 27,
                  "89.0.5": 27, "89.0.6": 27, "89.0.7": 27, "89.0.8": 27, "89.0.9": 27,
                  "89.0.10": 27, "89.0.11": 27, "89.0.12": 27, "89.0.13": 27,
-                 "89.0.14": 27, "89.0.15": 27, "89.0.16": 27, "89.0.17": 27, "89.0.18": 27}
+                 "89.0.14": 27, "89.0.15": 27, "89.0.16": 27, "89.0.17": 27, "89.0.18": 27,
+                 "89.0.19": 27, "89.0.20": 27, "89.0.21": 27,
+                 "89.0.22": 27, "89.0.23": 27}
 PACKAGE_PREFIX = "libs/pdf-translate/pdf_translate/"
 PACKAGE_NAME = "pdf-translate"
 RECORD_KEYS = {

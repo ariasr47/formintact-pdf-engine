@@ -383,6 +383,32 @@ def make_internal_space_run() -> None:
         doc.save(OUT / "internal_space_run.pdf", garbage=0, deflate=False, no_new_id=True)
 
 
+def make_heading_pair_resplit(out: Path) -> None:
+    """AC 63 case (e)'s hand-made fixture (BX-R4, ruling ac63-case-e-fixture-ruled-b).
+
+    Not a committed file since 2026-12-13: `test_tcq_note_gate_real_places.py` builds it into its
+    own temp folder, so the public engine tree carries no binary for it (a committed fixture needs
+    a redistribution ledger row, `tools/engine-export/redistribution-ledger.json`).
+
+    One page, two upright bold Helvetica 14 pt lines at x = 72, 18 pt apart (1.29 x the size,
+    inside the 0.95 to 1.75 band): the engine reads them as a two-line heading pair
+    (`skill_placement._heading_pairs`), nothing else in their box. Room to the right is about
+    the page's width. The test answers line 1 with a Spanish line about 1.4 x its room (the
+    library draws it below the 0.75 floor, so the pair is re-split) and line 2 with a short
+    line that carries a meaning `(= ...)`, which fits at full size at the strip step.
+    """
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=612, height=792)
+        page.insert_text(
+            pymupdf.Point(72, 100), "Notice of Hearing", fontsize=14, fontname="hebo"
+        )
+        page.insert_text(
+            pymupdf.Point(72, 118), "Date and Place", fontsize=14, fontname="hebo"
+        )
+        doc.set_metadata({})
+        doc.save(out / "heading_pair_resplit.pdf", garbage=0, deflate=False, no_new_id=True)
+
+
 def main() -> None:
     make_invoice()
     make_simple_ruled()
@@ -401,6 +427,7 @@ def main() -> None:
     make_page_box_anomaly()
     make_graphics_state_leak()
     make_internal_space_run()
+    # make_heading_pair_resplit(out) is not called here: the test that reads it builds it.
     print(f"fixtures written to {OUT}")
 
 

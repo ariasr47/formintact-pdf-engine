@@ -110,7 +110,7 @@ def probe(req: ProbeRequest) -> ProbeResponse:
         rejection=None,
         pages=[
             ProbePage(number=i + 1, has_text_layer=kind.has_text, scanned=kind.scanned,
-                      photo_words=kind.photo_words)
+                      photo_words=kind.photo_words, unreadable=kind.unreadable)
             for i, kind in enumerate(kinds)
         ],
     )
@@ -188,6 +188,9 @@ def prepare(req: PrepareRequest) -> PrepareResponse:
             )
             for r in state.requests
         ],
+        # INTERFACE §2.13: raw characters of each distinct help text sent as an item
+        # (skill_placement extra_widget_texts, de-duplicated), counted with len() as printed text.
+        help_text_chars=sum(len(t) for t in state.library.prepared_document.widget_only_texts),
     )
 
 

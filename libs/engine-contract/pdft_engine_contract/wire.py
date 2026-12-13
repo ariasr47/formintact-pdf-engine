@@ -28,6 +28,8 @@ def _ascending(pages: list[int]) -> list[int]:
 Pages = Annotated[list[PageNumber], Field(min_length=1), AfterValidator(_ascending)]
 
 Route = Literal["old-engine", "japanese-library"]
+# translation-call-quality INTERFACE §2.13: the kind of a line note on a translate reply (closed, AC 62).
+NoteKind = Literal["kept_as_original", "figures_mismatch"]
 EngineErrorCode = Literal["invalid_request", "job_not_found", "input_not_found", "page_out_of_range",
                           "render_in_progress", "prepared_state_mismatch", "internal_error"]
 ProbeOutcome = Literal["accepted", "rejected"]
@@ -71,6 +73,9 @@ class ProbePage(_Strict):
     # and fewer than 200 letters show), whitespace collapsed, cut near 120 characters. The
     # pages step quotes them so the customer knows these are the only words translated.
     photo_words: str | None = Field(default=None, max_length=200)
+    # Visible letters, but every font that draws them names at most half: sorted like a scan
+    # (kept or removed, never priced).
+    unreadable: bool = False
 
 
 class ProbeRejection(_Strict):
@@ -174,6 +179,9 @@ class PrepareResponse(_Strict):
     target_lang: str
     pages: list[PageNumber]
     requests: list[PreparedRequestWire]
+    # translation-call-quality INTERFACE §2.13: the raw characters of each distinct help text sent as an item,
+    # counted as printed text is; 0 for a form with none. Required: a reply without it is refused (AC 60).
+    help_text_chars: int = Field(ge=0)
 
     @model_validator(mode="after")
     def _indexed(self):
@@ -309,6 +317,16 @@ class CallbackRequest(_Strict):
 class WireResult(_Strict):
     id: str
     translation: str
+    # translation-call-quality INTERFACE §2.13: omitted when null, as WireItem.budget is, so a note-free
+    # reply keeps today's bytes (AC 62).
+    note: NoteKind | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_null_note(self, handler):
+        data = handler(self)
+        if data.get("note") is None:
+            data.pop("note", None)
+        return data
 
 
 _REPLY_TABLE = {

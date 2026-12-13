@@ -10,8 +10,10 @@ untypeable codepoint gives a model any reason to. The operator ruled option A:
 change the representation, for every provider, rather than special-case one.
 
 The chosen marker is a VISIBLE token: U+27E6/U+27E7 (MATHEMATICAL LEFT/RIGHT
-WHITE SQUARE BRACKET, `⟦`/`⟧`) wrapping a two-letter lowercase slot id, e.g.
-`⟦aa⟧`, `⟦ab⟧`, ... `⟦jv⟧` (256 slots/block, unchanged capacity). Chosen
+WHITE SQUARE BRACKET, `⟦`/`⟧`) wrapping a two-letter lowercase slot id (two to four
+letters since 2026-12-13), e.g.
+`⟦aa⟧`, `⟦ab⟧`, ... `⟦jv⟧` (256 slots/block then; no count limit since 2026-12-13,
+see `_slot_id`). Chosen
 empirically (GATE Z Z-3 DoD #1) by probing `⟦N⟧`, `[[N]]`, `{{N}}`, and
 `<x id="N"/>` against real claude-sonnet-5 in one-batch calls: all four visible
 shapes were dramatically better than the invisible codepoint, and once the
@@ -72,19 +74,26 @@ length floor look tempting as a cheap mitigation. It was rejected:
      than a max bound has.
   4. If a term does end up assigned to every occurrence of a short,
      high-frequency substring, the failure mode is still bounded and never
-     silent regardless of length: `mask_overflow`/`MASK_SLOTS_PER_BLOCK`
-     caps it at 256 masked matches per block, and `find_missing_tokens`
-     still reconciles the rest."""
+     silent regardless of length: every match is masked (no count limit
+     since 2026-12-13) and `find_missing_tokens` reconciles each one."""
 import re
 from dataclasses import dataclass, field
 
+from pdft_engine_contract.grammar import LONG_ID_LETTERS as _LONG_ID_LETTERS
 from pdft_engine_contract.grammar import MARKER_CLOSE as _MARKER_CLOSE  # noqa: F401
 from pdft_engine_contract.grammar import MARKER_OPEN as _MARKER_OPEN
 from pdft_engine_contract.grammar import MASK_TOKEN_RE
 
-MASK_SLOTS_PER_BLOCK = (
-    256  # unchanged cap (Z-3 DoD #3) -- no longer tied to a Unicode codepoint block
-)
+# 2026-12-13 (tcq AC 67, owner's pick A on docs/plans/2026-12-12-every-figure-hidden.md): no
+# count limit. A slot id is two letters of a-z (676, byte for byte the ids issued before),
+# then three, then four letters of the 17 in grammar.LONG_ID_LETTERS (4,913 + 83,521), so
+# one document has 89,110 names. The long names hold no vowel so that no quoted word of a
+# source has a token's shape (build review, 2026-12-13). The overflow path below stays as a
+# fail-safe; a 40-page order would need 2,228 protected values a page to reach it (most
+# measured on one page: 314).
+_SHORT_IDS = 26**2
+_LONG_WIDTHS = (3, 4)
+MASK_SLOTS_PER_BLOCK = _SHORT_IDS + sum(len(_LONG_ID_LETTERS) ** w for w in _LONG_WIDTHS)
 
 # Operator ruling, 2026-08-06 (folded into form-fidelity, not bounced -- diagnosed
 # during a real FL-150 translation, three composed defects):
@@ -129,8 +138,8 @@ MASK_SLOTS_PER_BLOCK = (
 #    marker's role with the punctuation's role, not merely an absence of a
 #    bug nobody tried to trigger. No further marker-shape change is proposed.
 #    The letters-only slot id, the ordered-segment isolation (Z-7), the
-#    collision-avoidance check, and MASK_SLOTS_PER_BLOCK are ALL UNCHANGED --
-#    only the two delimiter codepoints moved.
+#    collision-avoidance check, and MASK_SLOTS_PER_BLOCK were ALL UNCHANGED by
+#    that ruling -- only the two delimiter codepoints moved.
 #
 # 2. THE SHARED, PAGE-SCOPED COUNTER. `mask_block` used to start `next_slot` at
 #    0 on every call. Once masking became UNIT-scoped (form-fidelity Task 6,
@@ -156,12 +165,9 @@ MASK_SLOTS_PER_BLOCK = (
 #    page-scoped uniqueness to be sound: only then does a marker's slot id
 #    alone prove which unit's table it belongs to.
 #
-# MASK_SLOTS_PER_BLOCK stays 256, now shared per PAGE rather than per unit --
-# a real capacity reduction on very dense forms, left as-is because the
-# existing `mask_overflow` warning + literal-left-unmasked fallback (Z-3 DoD
-# #3) already degrades this gracefully and non-silently; widening the cap is a
-# separate, unrequested change.
-_SLOT_ALPHABET_SIZE = 26  # a-z
+# MASK_SLOTS_PER_BLOCK was 256 then, shared per document: dense forms ran out (12 of 82
+# known forms, 4,225 values sent as plain text; measured 2026-12-12) and nothing read the
+# overflow flag. Lifted 2026-12-13, see `_LONG_WIDTHS` above.
 
 
 @dataclass
@@ -175,13 +181,26 @@ class SlotCounter:
     fix; every call site outside pipeline.py)."""
 
     next_slot: int = field(default=0)
+    # Every token issued so far (any block sharing this counter), and every token-shaped
+    # literal any such block's source held. F1 (tcq AC 67, narrowed by ruling M-3): a source
+    # literal is hidden only when it equals an issued token; a later block never issues a
+    # token an earlier block's source already holds as text.
+    issued: set[str] = field(default_factory=set)
+    literals: set[str] = field(default_factory=set)
 
 
 def _slot_id(n: int) -> str:
-    """Base-26 lowercase letters, always exactly 2 characters -- 'aa'..'jv'
-    covers slots 0-255 (676 combinations are available; only 256 are ever
-    used). Never a digit -- see module docstring."""
-    return chr(ord("a") + n // _SLOT_ALPHABET_SIZE) + chr(ord("a") + n % _SLOT_ALPHABET_SIZE)
+    """'aa'..'zz' for slots 0-675 (base 26, as before), then 'bbb'..'zzz' and 'bbbb'..'zzzz'
+    over the 17 letters of LONG_ID_LETTERS. Never a digit -- see module docstring."""
+    if n < _SHORT_IDS:
+        return chr(ord("a") + n // 26) + chr(ord("a") + n % 26)
+    n -= _SHORT_IDS
+    base = len(_LONG_ID_LETTERS)
+    for width in _LONG_WIDTHS:
+        if n < base**width:
+            return "".join(_LONG_ID_LETTERS[n // base**k % base] for k in reversed(range(width)))
+        n -= base**width
+    raise ValueError("out of token ids")
 
 
 def _marker(n: int) -> str:
@@ -206,14 +225,55 @@ _SPACELESS_LETTERS = (
 )
 # A number also stops before a hyphen joined to a lowercase word of two or more letters:
 # `32-page`, `3-day`, `10-year` mask only the digits, so the model sees the word and can
-# translate it (homepage invoice 2026-10-26 came back "Edición impresa 32-page"). Uppercase
-# and mixed suffixes stay inside the number: `1040-SR`, `10-K`, `A1-bx92`, `1-877-487-2778`.
-_WORD_SUFFIX = r"-[a-zß-öø-ÿ]{2,}(?!\w)"
+# translate it (homepage invoice 2026-10-26 came back "Edición impresa 32-page"). All-capital
+# and mixed suffixes stay inside the number (a capitalised word does not, Z-14 below):
+# `1040-SR`, `10-K`, `A1-bx92`, `1-877-487-2778`.
+# Exception (Z-9, ledger number-token-ordinal-ending-to-model): an English ordinal ending
+# (st, nd, rd, th) at a word end straight after a digit is not hidden: `5th`, `21st` mask
+# only the digits, so the model can write the target's form. Capital ordinals (`1ST`) and
+# endings not at a word end (`5ths`, `4th_`, `4thQuarter`) stay inside. This loosens the
+# pattern on purpose.
+# Z-14 (ledger ac70-capitalised-word-stop): a hyphen or underscore joined to a capitalised
+# word (one capital, two or more lowercase letters, at a word end, not before a dot and a
+# letter, so `2_Section.4` stops but `2023_Report.pdf` stays whole) also stops the number:
+# `1490S-Patient's`, `1_Page` hide only `1490S` / `1`. All-capital suffixes (`1040-SR`) and
+# file names (`2023_Report.pdf`) stay whole.
+_WORD_SUFFIX = (
+    r"(?:-[a-zß-öø-ÿ]{2,}(?!\w)|[-_][A-ZÀ-ÖØ-Þ][a-zß-öø-ÿ]{2,}(?!\w)(?!\.[^\W\d_]))"
+)
+# 2026-12-13 (tcq AC 67 carried scope, owner's pick A on
+# docs/plans/2026-12-12-every-figure-hidden.md): a comma, colon or slash that stands directly
+# between two ASCII digits belongs to the number, so `1,250.00`, `1.250,00`, `10:30`, `6/12`
+# and `445/2000` each leave as ONE token. They used to leave as two tokens around the visible
+# mark, and nothing proved the two came back in order. A mark followed by a space (`lines 3, 4`)
+# or by a letter is not joined. No language is assumed: each figure returns as printed.
 _NUMBER_RE = re.compile(
-    rf"#?[0-9](?:[0-9]|(?!{_WORD_SUFFIX})(?![{_SPACELESS_LETTERS}])[\w.-])*"
+    rf"#?[0-9](?:[0-9]|(?<=[0-9])[,:/](?=[0-9])|(?!{_WORD_SUFFIX})(?!(?<=[0-9])(?:st|nd|rd|th)(?!\w))"
+    rf"(?![{_SPACELESS_LETTERS}])[\w.-])*"
 )
 _URL_RE = re.compile(r"\bhttps?://\S+\b")
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+# Whole-value classifiers (operator ruling 2026-11-14, translation practice audit gap 7;
+# amends the engine-core pinned order "glossary, numeric IDs/dates, URLs, emails"). A
+# value the site promises stays exactly as it is must leave as ONE token, so the model
+# cannot touch part of it:
+#   - URLs and emails are classified BEFORE dates and numbers. With numbers first,
+#     `john123@example.com` left as `john«aa»@example.com`: the digits were the only
+#     protected part, and `_EMAIL_RE` could no longer match across the marker.
+#   - A bare `www.` address had no classifier at all. The grammar below is ASCII host
+#     labels plus an optional path ending in a letter, digit or slash, never `\S+`:
+#     typeset text glues words to an address (`www.irs.gov—the official site`), and a
+#     greedy match would hold those words back from translation.
+#   - A slash date (`03/04/2026`) left as three tokens with the slashes visible, and
+#     `find_missing_tokens` only proves each token is present, not their order. One
+#     token makes a swapped day and month impossible instead of merely forbidden.
+# Glossary/DNT terms still run first.
+_WWW_RE = re.compile(
+    r"(?<![\w@./-])www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+    r"(?:/[A-Za-z0-9._~%/?#=&+-]*[A-Za-z0-9/])?",
+    re.IGNORECASE,
+)
+_SLASH_DATE_RE = re.compile(r"(?<![\w/])\d{1,4}/\d{1,2}/\d{1,4}(?![\w/])")
 
 
 @dataclass
@@ -265,6 +325,7 @@ def mask_block(text: str, dnt_terms: list[str], counter: SlotCounter | None = No
     table: dict[str, MaskEntry] = {}
     overflow = False
     counter = counter or SlotCounter()
+    counter.literals.update(MASK_TOKEN_RE.findall(text))
 
     def take_slot() -> str | None:
         # Collision safety (Z-3 DoD #2): a candidate token is only used if it
@@ -284,7 +345,8 @@ def mask_block(text: str, dnt_terms: list[str], counter: SlotCounter | None = No
         while counter.next_slot < MASK_SLOTS_PER_BLOCK:
             token = _marker(counter.next_slot)
             counter.next_slot += 1
-            if token not in text:
+            if token not in text and token not in counter.literals:
+                counter.issued.add(token)
                 return token
         overflow = True
         return None
@@ -316,7 +378,9 @@ def mask_block(text: str, dnt_terms: list[str], counter: SlotCounter | None = No
                 pos = idx + len(term)
         return out
 
-    def mask_regex_segments(segments: Segments, pattern: re.Pattern, category: str) -> Segments:
+    def mask_regex_segments(
+        segments: Segments, pattern: re.Pattern, category: str, accept=None
+    ) -> Segments:
         out: Segments = []
         for chunk, is_marker in segments:
             if is_marker:
@@ -324,6 +388,8 @@ def mask_block(text: str, dnt_terms: list[str], counter: SlotCounter | None = No
                 continue
             last = 0
             for m in pattern.finditer(chunk):
+                if accept is not None and not accept(m.group(0)):
+                    continue  # stays text, translated
                 if m.start() > last:
                     out.append((chunk[last:m.start()], False))
                 token = take_slot()
@@ -340,18 +406,30 @@ def mask_block(text: str, dnt_terms: list[str], counter: SlotCounter | None = No
     segments: Segments = [(text, False)]
     for term in dnt_terms:                                          # 1. DNT/glossary literal, first
         segments = mask_glossary_term(segments, term)
-    segments = mask_regex_segments(segments, _DATE_RE, "date")  # 2a. dates (before generic numbers)
-    segments = mask_regex_segments(segments, _NUMBER_RE, "number")  # 2b. numeric IDs
-    segments = mask_regex_segments(segments, _URL_RE, "url")        # 3. URLs
-    segments = mask_regex_segments(segments, _EMAIL_RE, "email")    # 4. emails
+    # F1 (tcq AC 67, narrowed by ruling M-3; keep-words first by ruling M-2): text equal to a
+    # token issued on this document's counter hides as its own token, so it travels and
+    # returns verbatim and never reads as that token. Any other `«xy»` (a quoted word) stays
+    # text and is translated.
+    segments = mask_regex_segments(
+        segments, MASK_TOKEN_RE, "glossary", accept=lambda s: s in counter.issued
+    )
+    segments = mask_regex_segments(segments, _URL_RE, "url")        # 2a. URLs with a scheme
+    segments = mask_regex_segments(segments, _WWW_RE, "url")        # 2b. bare www. addresses
+    segments = mask_regex_segments(segments, _EMAIL_RE, "email")    # 3. emails
+    segments = mask_regex_segments(segments, _DATE_RE, "date")      # 4a. ISO dates
+    segments = mask_regex_segments(segments, _SLASH_DATE_RE, "date")  # 4b. slash dates
+    segments = mask_regex_segments(segments, _NUMBER_RE, "number")  # 5. numeric IDs, last
     masked_text = "".join(chunk for chunk, _ in segments)
     return MaskResult(masked_text=masked_text, table=table, overflow=overflow)
 
 
 def unmask(text: str, table: dict[str, MaskEntry]) -> str:
-    for token, entry in table.items():
-        text = text.replace(token, entry.original_text)
-    return text
+    """One pass: each token is replaced once and the replaced text is never read again, so
+    an original that looks like another token (F1) prints as itself (BUILD-REVIEW-29 I-1)."""
+    if not table:
+        return text
+    pattern = re.compile("|".join(re.escape(t) for t in sorted(table, key=len, reverse=True)))
+    return pattern.sub(lambda m: table[m.group(0)].original_text, text)
 
 
 def find_missing_tokens(text: str, table: dict[str, MaskEntry]) -> list[str]:
@@ -370,7 +448,9 @@ def find_missing_tokens(text: str, table: dict[str, MaskEntry]) -> list[str]:
     return [token for token in table if token not in text]
 
 
-def find_foreign_tokens(text: str, table: dict[str, MaskEntry]) -> list[str]:
+def find_foreign_tokens(
+    text: str, table: dict[str, MaskEntry], issued: set[str] | frozenset[str] | None = None
+) -> list[str]:
     """Operator ruling 2026-08-06, fix 3 (module docstring). find_missing_tokens'
     exact counterpart and blind spot: it can only ever prove a unit's OWN tokens
     are present, never that an EXTRA, unrelated marker-shaped fragment is not. A
@@ -386,5 +466,12 @@ def find_foreign_tokens(text: str, table: dict[str, MaskEntry]) -> list[str]:
     happens to hold too, and this function would wrongly call it legitimate.
     Callers MUST call this against the raw (pre-unmask) translated text, exactly
     like find_missing_tokens, and treat any non-empty result the same way:
-    damage, never drawn."""
-    return sorted(set(MASK_TOKEN_RE.findall(text)) - set(table))
+    damage, never drawn.
+
+    F2 (tcq AC 67): with `issued` (every token the document issued, any unit), only a
+    token in `issued - table` is foreign; a token-shaped string never issued is plain
+    text. The default keeps the strict result."""
+    found = set(MASK_TOKEN_RE.findall(text)) - set(table)
+    if issued is not None:
+        found &= set(issued)
+    return sorted(found)

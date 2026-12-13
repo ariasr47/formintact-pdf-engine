@@ -12,10 +12,10 @@ CORE = "Learned by completing online sessions."
 SPANISH = "Aprendieron completando sesiones en linea."
 
 
-def _pdf(path, text, *, field=None):
+def _pdf(path, text, *, field=None, render_mode=0):
     doc = pymupdf.open()
     page = doc.new_page(width=400, height=200)
-    page.insert_text(ORIGIN, text, fontsize=11, fontname="helv")
+    page.insert_text(ORIGIN, text, fontsize=11, fontname="helv", render_mode=render_mode)
     if field is not None:
         widget = pymupdf.Widget()
         widget.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
@@ -50,6 +50,16 @@ def test_a_field_whose_own_label_sits_inside_it_is_not_checked(tmp_path):
     field = (70, 88, 200, 104)
     source = _pdf(tmp_path / "source.pdf", "Learned by completing online sessions.", field=field)
     placed = _pdf(tmp_path / "placed.pdf", SPANISH, field=field)
+    assert field_overlap.covering_cores(source, placed, ROWS) == (set(), 0)
+
+
+def test_invisible_search_text_under_a_field_is_not_named(tmp_path):
+    # An unchanged line is drawn from its source shapes, with invisible text set over it
+    # for search. Naming it would refund an order for letters nobody sees.
+    field = _gap_field("Learned by completing ")
+    source = _pdf(tmp_path / "source.pdf", "Learned by completing         online sessions.",
+                  field=field)
+    placed = _pdf(tmp_path / "placed.pdf", SPANISH, field=field, render_mode=3)
     assert field_overlap.covering_cores(source, placed, ROWS) == (set(), 0)
 
 

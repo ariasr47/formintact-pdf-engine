@@ -13,18 +13,20 @@ from pathlib import Path
 
 import pikepdf
 import pymupdf
+import pytest
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables.DefaultTable import DefaultTable
 
-from pdf_translate import run_extract, run_retypeset, run_strip
+from pdf_translate import GlyphError, run_extract, run_retypeset, run_strip
 from pdf_translate.strip_text import (
     leftover_page_text,
     page_rawdict_without_annots,
     page_textdict_without_annots,
 )
 from pdf_translate.typography import _program_observation
+from tests.test_source_retention import _target_font
 
 FONTS = Path(__file__).resolve().parents[3] / 'apps' / 'engine' / 'pdft_engine' / 'assets' / 'fonts'
 FULL = {role: FONTS / f'FormIntactSans-{name}.ttf' for role, name in (
@@ -193,3 +195,39 @@ def test_a_field_set_slightly_into_its_label_still_stops_the_label(tmp_path):
     with pymupdf.open(output) as document:
         label = document[0].search_for('completo:')
     assert label and label[0].x1 <= start
+
+
+def test_two_symbols_the_face_lacks_refuse_the_line_and_name_its_page(tmp_path):
+    """A changed line holding two symbols the target face lacks used to raise a typography
+    error with no page, so the engine could not remedy it and the whole job failed with no
+    file. It must be the per-line glyph refusal, which names the line and its page."""
+    original = tmp_path / 'original.pdf'
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=200)
+        page.insert_text((40, 100), 'Household income', fontname='helv', fontsize=11)
+        document.save(original)
+    stripped, output = tmp_path / 'stripped.pdf', tmp_path / 'output.pdf'
+    run_strip(str(original), str(stripped))
+    extracted = run_extract(str(original), str(tmp_path))
+    face = _target_font(tmp_path / 'target.ttf', chars=' Ingresocasa')
+    with TTFont(face) as font:  # a real face draws its missing-glyph box, so glyph 0 has an outline
+        pen = TTGlyphPen(None)
+        pen.moveTo((50, 0))
+        pen.lineTo((50, 700))
+        pen.lineTo((600, 700))
+        pen.lineTo((600, 0))
+        pen.closePath()
+        font['glyf']['.notdef'] = pen.glyph()
+        font.save(face)
+    mapping = tmp_path / 'mapping.json'
+    mapping.write_text(json.dumps({
+        'lang': 'es', 'fonts': {role: str(face) for role in ('regular', 'bold', 'italic', 'bold_italic')},
+        'translations': {'Household income': 'Ingreso ≥ → casa'},
+    }), encoding='utf-8')
+    with pytest.raises(GlyphError) as caught:
+        run_retypeset(str(stripped), extracted.segments_path, str(mapping), str(output),
+                      original=str(original))
+    items = caught.value.refusals['glyph_misses']
+    assert {item['char'] for item in items} == {'≥', '→'}
+    assert {item['core'] for item in items} == {'Household income'}
+    assert {item['page'] for item in items} == {0}

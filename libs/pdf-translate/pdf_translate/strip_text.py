@@ -210,8 +210,8 @@ def strip_xobjects(res, pdf, page_index, report, seen, depth=1):
     if res is None:
         return
     xobjs = res.get('/XObject')
-    if xobjs is None:
-        return
+    # A resources dictionary with no /XObject still has its /ExtGState walked
+    # below, so an absent /XObject is an empty loop here, not a return.
     # Sorted by name: pikepdf's dictionary iteration runs through a
     # hash-randomized structure, so the same file walks its XObjects in a
     # different order in each process. Nothing about WHAT is stripped
@@ -219,7 +219,7 @@ def strip_xobjects(res, pdf, page_index, report, seen, depth=1):
     # name is recorded when two of them point at one object, since `seen`
     # skips whichever comes second. Sorting the finished report would fix
     # only the first half, so the traversal is what gets pinned.
-    for name, xo in sorted(dict(xobjs).items()):
+    for name, xo in sorted(dict(xobjs or {}).items()):
         key = _objgen(xo)
         if key is not None and key != (0, 0):
             if key in seen:
@@ -235,6 +235,37 @@ def strip_xobjects(res, pdf, page_index, report, seen, depth=1):
                  'depth': depth})
         strip_xobjects(xo.get('/Resources'), pdf, page_index, report, seen,
                        depth + 1)
+    # A soft mask (/ExtGState /SMask /G) is a drawing that can hold a second
+    # visible copy of the lettering. Left in, the leftover check below refuses
+    # the file after payment (89.0.21).
+    states = res.get('/ExtGState')
+    if not isinstance(states, pikepdf.Dictionary):
+        return  # absent, or damaged (an array, a name, null): nothing to walk
+    for name, state in sorted(dict(states).items()):
+        mask = state.get('/SMask') if isinstance(state, pikepdf.Dictionary) else None
+        group = mask.get('/G') if isinstance(mask, pikepdf.Dictionary) else None
+        if not isinstance(group, pikepdf.Stream):
+            continue
+        key = _objgen(group)
+        if key is not None and key != (0, 0):
+            if key in seen:
+                continue
+            seen.add(key)
+        try:
+            gdata, gremoved = strip_ops(group, pdf)
+            if gremoved:
+                group.write(b'q\n' + gdata + b'\nQ\n')
+                report['form_xobjects_stripped'].append(
+                    {'page': page_index, 'xobject': f'{name}/SMask/G',
+                     'blocks': gremoved, 'depth': depth})
+            strip_xobjects(group.get('/Resources'), pdf, page_index, report, seen,
+                           depth + 1)
+        except Exception:  # noqa: BLE001 -- an unreadable mask is left as it was
+            # A mask this walk cannot read, or whose own resources it cannot
+            # read, stays as it was before 89.0.21: nothing reached only through
+            # a mask was walked then. If letters are left, the leftover check
+            # still refuses the file.
+            continue
 
 
 def _annots_free_textpage(page):
@@ -395,6 +426,22 @@ def page_rawdict_without_annots(page):
     if any(char['c'] == UNMAPPED for span in _spans(data) for char in span['chars']):
         _blank_unmapped(page, data)
     return _to_unrotated(data, page)
+
+
+def page_glyph_spans_without_annots(page):
+    """Spans of the page CONTENT read with ActualText ignored: each glyph by the name its own
+    font gives it (ToUnicode), the same name the glyph log sees. Same annotation-free display
+    list and unrotated space as page_textdict_without_annots. Returns [(origin, font, size,
+    text, width, chars)], text joined from rawdict chars; chars is [(c, origin_x, origin_y)]."""
+    dl = page.get_displaylist(annots=False)
+    tp = dl.get_textpage(flags=3 | pymupdf.TEXT_IGNORE_ACTUALTEXT)
+    if not isinstance(tp, pymupdf.TextPage):
+        tp = pymupdf.TextPage(tp)
+    data = _to_unrotated(tp.extractRAWDICT(), page)
+    return [(tuple(s['origin']), s['font'], s['size'], ''.join(c['c'] for c in s['chars']),
+             s['bbox'][2] - s['bbox'][0],
+             tuple((c['c'], c['origin'][0], c['origin'][1]) for c in s['chars']))
+            for s in _spans(data)]
 
 
 def leftover_page_text(path):

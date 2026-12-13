@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import shutil
 import tempfile
@@ -32,9 +33,10 @@ from pdft_engine_contract.notices import (
     SOURCE_TEXT_DETAIL_ONE,
 )
 
-from pdft_engine import pdfops, timing
+from pdft_engine import added_meaning, fit_budget, line_notes, pdfops, timing
 
 NATIVE_ROUTE = "japanese-library"
+logger = logging.getLogger("pdft_engine.line_notes")
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,8 @@ class TranslateReply:
     status: str
     cause: str | None
     results: list | tuple | None
+    # translation-call-quality E3: item id -> note kind, only for items that carry one.
+    notes: dict = field(default_factory=dict)
 
 
 class RenderSink(Protocol):
@@ -204,6 +208,18 @@ PAGE_TEXT_LEFT_IN_SOURCE_LANGUAGE_SEVERITY = "advisory"
 PAGE_COPIED_UNCHANGED_MESSAGE = (
     "This page has no text layer — it was copied through unchanged."
 )
+# Delivered board (2026-12-05): a page whose letters no program can name is kept as printed.
+PAGE_UNREADABLE_KEPT_MESSAGE = "We can't read its words, so it was kept as printed."
+# Sidecar in the prepared root (tamper-bound with it): original numbers of the pages the
+# library saw blank and the engine puts back from the source after placement.
+UNREADABLE_PAGES_FILE = "unreadable-pages.json"
+
+
+def _unreadable_kept(root: Path) -> frozenset[int]:
+    path = root / UNREADABLE_PAGES_FILE
+    if not path.exists():
+        return frozenset()
+    return frozenset(int(n) for n in json.loads(path.read_text(encoding="utf-8"))["pages"])
 
 
 def _warning(code: str) -> WarningRecord:
@@ -237,12 +253,61 @@ def native_items(masked_texts, item_budgets=()) -> tuple[TranslationItem, ...]:
                  for index, text in enumerate(masked_texts))
 
 
+def _note_item_maps(prepared) -> tuple[dict[str, tuple[str, ...]], set[str]]:
+    """(item text sent -> the cores it prints, the help-text item texts): the join E3's
+    decision needs between a note on a sent item and the places that item is printed."""
+    masked = dict(prepared.masked)
+    tagged = dict(prepared.tagged_lines)
+    item_cores: dict[str, tuple[str, ...]] = {}
+    for core, block in masked.items():
+        item_cores[tagged.get(core) or block.masked_text] = (core,)
+    for group in prepared.paragraphs:
+        item_cores[group.item_text] = tuple(group.cores)
+    help_texts = {masked[core].masked_text for core in prepared.widget_only_texts if core in masked}
+    return item_cores, help_texts
+
+
+# Refusals of room, as against a line the face cannot draw or a page that did not settle.
+ROOM_KINDS = frozenset({"overflow_below_floor", "scaled_below_floor"})
+
+
+def cores_answered_as_printed(prepared, replies) -> frozenset[str]:
+    """The line cores whose reply came back exactly as the line was sent ("No" -> "No").
+
+    Such a reply is a translation. When the library then refuses the line its room, the
+    line is drawn as its source text, so the page reads exactly as the reply does: it is a
+    placed line, not one left untranslated. Found 2026-12-09: a "No" printed inside the
+    library's 32 pt right margin was reported as having no room, which refunds an order
+    for a page that is right. A paragraph is not covered: its lines share one reply."""
+    item_cores, _help_texts = _note_item_maps(prepared)
+    replies = fit_budget.joined_answers(prepared, replies)
+    return frozenset(
+        cores[0] for text, cores in item_cores.items()
+        if len(cores) == 1 and replies.get(text) == text
+    )
+
+
+def _meaning_gate(result, item_cores) -> dict[str, bool]:
+    """Z-13: for each item whose reply added a meaning, whether that meaning prints. The
+    item's final drawn text (its cores' outcome texts, in reading order, one space between)
+    is compared with the kept form recorded in placement; no form (None) never prints."""
+    drawn = {outcome.core: outcome.translation for outcome in result.outcomes}
+    gate: dict[str, bool] = {}
+    for text, form in result.meaning_forms.items():
+        cores = item_cores.get(text, ())
+        final = " ".join(drawn.get(core, core) for core in cores)
+        gate[text] = form is not None and added_meaning.same_drawn_text(final, form)
+    return gate
+
+
 def _native_translate_fn(
     target_lang: str,
     sink: RenderSink,
     *,
     translate_outcome: dict[str, str | None],
     item_budgets: tuple[int | None, ...] = (),
+    notes_out: dict[str, str] | None = None,
+    replies_out: dict[str, str] | None = None,
 ):
     def translate(masked_texts: list[str]) -> dict[str, str] | None:
         if sink.is_cancelled():
@@ -257,10 +322,17 @@ def _native_translate_fn(
             if set(by_id) != expected or len(results) != len(expected):
                 translate_outcome["cause"] = "translation_protocol"
                 return None
-            return {
+            if notes_out is not None:
+                for item_id, kind in (reply.notes or {}).items():
+                    if item_id in expected:
+                        notes_out[masked_texts[int(item_id)]] = kind
+            replies = {
                 masked_texts[int(item_id)]: translation
                 for item_id, translation in by_id.items()
             }
+            if replies_out is not None:
+                replies_out.update(replies)
+            return replies
         if reply.status == "skipped":
             translate_outcome["cause"] = reply.cause or "engine_error"
             return None
@@ -302,6 +374,9 @@ def _occurrence_coverage(
     provider_cause: str | None,
     *,
     has_text_layer: tuple[bool, ...] | None = None,
+    note_flag_pages: frozenset[int] = frozenset(),
+    unreadable_pages: frozenset[int] = frozenset(),
+    answered_as_printed: frozenset[str] = frozenset(),
 ) -> list[PageCoverage]:
     outcome_by_core = {item.core: item for item in result.outcomes}
     if len(outcome_by_core) != len(result.outcomes):
@@ -322,7 +397,9 @@ def _occurrence_coverage(
             )
             if not has_text
         }
-    placement_reverted_pages: set[int] = set()
+    # A page that needs more notes than it has room for (or whose marker found no clear spot)
+    # is reported through the existing source-text flag (E3, AC 63).
+    placement_reverted_pages: set[int] = set(note_flag_pages)
     provider_failed_pages: set[int] = set()
 
     for occurrence in prepared.native_occurrences:
@@ -335,10 +412,23 @@ def _occurrence_coverage(
             outcome = "skipped"
             reason = provider_cause
             provider_failed_pages.add(occurrence.original_page)
+        elif occurrence.subset_page in getattr(result, "kept_pages", ()):
+            # A page the engine could not settle is delivered as printed: every line on it is
+            # skipped and the page carries the existing left-in-source flag (page safety net).
+            outcome = "skipped"
+            reason = "engine_error"
+            placement_reverted_pages.add(occurrence.original_page)
         elif terminal.outcome == "masking_incomplete":
             outcome = "skipped"
             reason = "masking_incomplete"
             warnings.append(_warning("masking_incomplete"))
+        elif (
+            terminal.outcome == "left_in_original"
+            and occurrence.core in answered_as_printed
+            and result.retention_kinds.get(occurrence.core) in ROOM_KINDS
+        ):
+            # `cores_answered_as_printed`: the page shows this line as its reply has it.
+            outcome = "fitted"
         elif terminal.outcome == "left_in_original":
             outcome = "skipped"
             native_kind = result.retention_kinds.get(
@@ -451,7 +541,11 @@ def _occurrence_coverage(
         elif page_number in copied_unchanged_pages:
             page_flag = "page_copied_unchanged"
             page_flag_severity = "advisory"
-            page_flag_copy = PAGE_COPIED_UNCHANGED_MESSAGE
+            page_flag_copy = (
+                PAGE_UNREADABLE_KEPT_MESSAGE
+                if page_number in unreadable_pages
+                else PAGE_COPIED_UNCHANGED_MESSAGE
+            )
             source_flag = source_severity = source_copy = None
         else:
             page_flag = page_flag_severity = page_flag_copy = None
@@ -630,6 +724,8 @@ def _run_native_document(
         )
 
         translate_outcome: dict[str, str | None] = {"cause": None}
+        notes_by_text: dict[str, str] = {}
+        replies_by_text: dict[str, str] = {}
         started = time.perf_counter()
         result = skill_placement.place_prepared_document(
             prepared=prepared_document,
@@ -638,6 +734,8 @@ def _run_native_document(
                 sink,
                 translate_outcome=translate_outcome,
                 item_budgets=prepared_document.item_budgets,
+                notes_out=notes_by_text,
+                replies_out=replies_by_text,
             ),
             lang=lang_tag,
             font=font_roles,
@@ -658,12 +756,43 @@ def _run_native_document(
         if sink.is_cancelled():
             return [], {}, {}, ()
 
+        # Unreadable pages were blank in the library's view: put the printed page back from
+        # the source, with the page net's restore and read-back, before notes and delivery.
+        unreadable_kept = _unreadable_kept(temp_root)
+        restore = {i for i, n in enumerate(kept_pages) if n in unreadable_kept}
+        if restore:
+            if any(has_text_layer[i] for i in restore):
+                raise ValueError("unreadable page was placed")
+            pdfops.restore_printed_pages(Path(result.pdf), temp_root / "subset.pdf", restore)
+
         core_outcomes = _terminal_core_outcomes(prepared_document, result)
+        # Line notes (E3): a strict no-op for a reply with no note.
+        item_cores, help_texts = _note_item_maps(prepared_document)
+        note_plan = line_notes.plan_notes(
+            fit_budget.joined_notes(prepared_document, notes_by_text, {*item_cores, *help_texts}),
+            item_cores,
+            help_texts,
+            [
+                occurrence
+                for occurrence in prepared_document.native_occurrences
+                if occurrence.subset_page not in getattr(result, "kept_pages", ())
+            ],
+            meaning_gate=_meaning_gate(result, item_cores),
+        )
+        note_flag_pages = set(note_plan.flagged_pages)
+        if not note_plan.is_empty:
+            note_flag_pages |= line_notes.draw_notes(
+                result.pdf, note_plan, font_roles["regular"]
+            )
+            logger.info(line_notes.log_line(note_plan))
         pages = _occurrence_coverage(
             prepared_document,
             result,
             translate_outcome["cause"],
             has_text_layer=has_text_layer,
+            note_flag_pages=frozenset(note_flag_pages),
+            unreadable_pages=unreadable_kept,
+            answered_as_printed=cores_answered_as_printed(prepared_document, replies_by_text),
         )
         document_tmp = temp_root / "document.pdf.tmp"
         shutil.copyfile(result.pdf, document_tmp)
@@ -796,8 +925,22 @@ def prepare_document_state(
     pdfops.write_page_subset_pdf(
         pdf_path, list(selected_pages), subset_path, drop_hidden_text=True
     )
+    found = pdfops.unreadable_pages(pdf_path, strict=True) & frozenset(selected_pages)
+    library_source = subset_path
+    if found:
+        # The library never sees an unreadable page's letters: it gets a view where that page
+        # draws nothing; the engine puts the print back after placement (_run_native_document).
+        library_source = root / "subset-readable.pdf"
+        pdfops.write_readable_view(
+            subset_path,
+            {i for i, n in enumerate(selected_pages) if n in found},
+            library_source,
+        )
+        (root / UNREADABLE_PAGES_FILE).write_text(
+            json.dumps({"pages": sorted(found)}), encoding="utf-8", newline="\n"
+        )
     document = skill_placement.prepare_document_translation(
-        source_pdf=subset_path,
+        source_pdf=library_source,
         workdir=root / "place",
         dnt_terms=tuple(dnt_terms),
         selected_original_pages=selected_pages,

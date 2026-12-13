@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "release_id": "pdf-translate-89.0.18-observation-cache",
+  "release_id": "pdf-translate-89.0.23-field-first",
   "scope": "behavior-release",
-  "version": "89.0.18",
+  "version": "89.0.23",
   "origin_revision": "d392c5d0f1bd9f9312879dcd4dc4336d96201bb7",
-  "adopted_owner_revision": "c7cbdb7601c0bea831a3960169dea714b6f39d9b",
-  "source_digest": "95896298e9851851ee9da7cee4f2e9fc72beeb1f91bfe216e2eae9342ef98745",
+  "adopted_owner_revision": "b413dbe2b9519db4494d8ca85a8994c851443a99",
+  "source_digest": "cf570cfe1f02d730d3980717f095eb7d16beb725e2b43f1ab6f27d28de8a5197",
   "license_digest": "1bf3136c754246a00a7ecd2591b7ffad12be6ff621333c6828a9ddf0db572a3f",
   "files": [
     {
@@ -55,8 +55,8 @@
     },
     {
       "path": "pdf_translate/extract_segments.py",
-      "size": 59369,
-      "sha256": "0b33e393d3d9d82894aa33b0ae1f63c285e194b359997aa9758e0b9580f66c66"
+      "size": 76622,
+      "sha256": "cae48f4edba8111322fbc8592f8b9ab43ff96a6a2f119e5176902381dafef83c"
     },
     {
       "path": "pdf_translate/field_fonts.py",
@@ -100,8 +100,8 @@
     },
     {
       "path": "pdf_translate/retypeset.py",
-      "size": 151640,
-      "sha256": "7629d44b721ffdb9911aceee45194c81d44930585091923dafc4a575ab5e95a0"
+      "size": 164901,
+      "sha256": "31521d2a6690301ad5374d2db577816df0d0b20231574199b92ec81b264887d6"
     },
     {
       "path": "pdf_translate/review.py",
@@ -115,13 +115,13 @@
     },
     {
       "path": "pdf_translate/source_retention.py",
-      "size": 91563,
-      "sha256": "375c9fa781dca1e1fb4e23fe863a2c77227ff31af7ce1e61d90e629dbbea305f"
+      "size": 101352,
+      "sha256": "35cb6838d88d6e57532a0554a8e9c9f5385a5804fa8e506fb189a597d840f51b"
     },
     {
       "path": "pdf_translate/strip_text.py",
-      "size": 44619,
-      "sha256": "2ac6bb60c0567181f557ee75a1855be380a724cdf9fa2e88e400345c8c7df30a"
+      "size": 47288,
+      "sha256": "627facc33bd059376c10159484ccc33b42f5f246b18eb82976aa47638878a2c7"
     },
     {
       "path": "pdf_translate/typography.py",
